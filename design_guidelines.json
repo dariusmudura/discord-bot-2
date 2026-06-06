@@ -1,0 +1,66 @@
+{
+  "theme": "dark",
+  "archetype": "4 (Swiss & High-Contrast)",
+  "domain": "Developer Tools / Admin Dashboard",
+  "typography": {
+    "heading_font": "Outfit",
+    "body_font": "IBM Plex Sans",
+    "heading_strategy": "Tight letter spacing (tracking-tight), radical weight contrast. Outfit for technical yet approachable headers.",
+    "body_strategy": "Sterile mono-inspired body font for legibility and technical data density."
+  },
+  "color_palette": {
+    "background_primary": "#050505",
+    "background_secondary": "#111111",
+    "background_elevated": "#1A1A1A",
+    "border_subtle": "#262626",
+    "border_strong": "#404040",
+    "text_primary": "#FFFFFF",
+    "text_secondary": "#A3A3A3",
+    "accent_primary": "#FFFFFF",
+    "accent_secondary": "#2563EB",
+    "success": "#10B981",
+    "warning": "#F59E0B",
+    "danger": "#EF4444"
+  },
+  "layout_and_spacing": {
+    "strategy": "The 'Control Room' Grid - high density, functional beauty. Bento grids for dashboard widgets.",
+    "sidebar": "Fixed width sidebar (w-64) with subtle border-r (border-border/40), dark transparent background with backdrop blur.",
+    "padding_scale": "p-4, p-6 for widgets, p-8 for layout sections. Generous spacing between major sections.",
+    "radius": "rounded-lg for cards, rounded-md for inner elements, keeping the UI relatively sharp.",
+    "borders": "Grid Borders (The 'Technical' Look). Heavy use of 1px border-border/40 to separate elements without using heavy shadows."
+  },
+  "components": {
+    "buttons": "Shadcn UI Button. High contrast. Primary buttons: bg-white text-black hover:bg-gray-200. Accent buttons: bg-[#111111] text-white border border-[#262626] hover:bg-[#1A1A1A].",
+    "cards": "Cardless or flat cards with 1px border. bg-[#111111] border-[#262626] rounded-lg.",
+    "tables": "Shadcn UI Table. Dense padding, left-aligned columns. Hover states on rows with bg-white/5.",
+    "modals": "Shadcn UI Dialog. Glassmorphism backdrop (backdrop-blur-xl bg-black/60). Panel: bg-[#050505] border border-[#262626].",
+    "forms": "Shadcn UI Form, Input, Select. Dark inputs with bg-[#0A0A0A], border-[#262626], focus:ring-1 focus:ring-white.",
+    "badges": "Status badges for Pending/Approved/Rejected. Use border + subtle bg tint (e.g., Pending: text-amber-500 bg-amber-500/10 border-amber-500/20)."
+  },
+  "media": {
+    "image_urls": [
+      {
+        "url": "https://images.pexels.com/photos/12627677/pexels-photo-12627677.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "category": "login_background",
+        "description": "Abstract dark geometry to be used as a full-screen background on the Discord OAuth login page with an overlay (bg-black/70)."
+      }
+    ]
+  },
+  "motion": {
+    "hover_states": "Micro-interactions: Buttons translate-y-[-1px] on hover, borders brighten on hover (border-white/20).",
+    "transitions": "transition-all duration-200 ease-out"
+  },
+  "icons": {
+    "library": "lucide-react",
+    "usage": "Use consistently sized icons (w-4 h-4 or w-5 h-5). Stroke width 1.5 for a sleeker look."
+  },
+  "specific_instructions": {
+    "login_page": "Must feature a centered glassmorphism card over the abstract geometry background. Card should contain a prominent 'Autentificare cu Discord' button. DO NOT use generic Discord purple. Use a stark white button (bg-white text-black) or dark technical button.",
+    "dashboard_layout": "Sidebar on the left with links: Setări, Depuneri CV, Cereri Învoire. Top bar with user profile and 'Deconectare' dropdown.",
+    "language": "All text must be in Romanian (e.g., 'Depunere CV', 'Cerere Învoire', 'Aprobă', 'Respinge').",
+    "testing": "All interactive elements must include 'data-testid' attributes (e.g. data-testid='approve-cv-button').",
+    "cv_modal": "Detail modal showing 'poză buletin (URL)', 'nume', 'luni in oras', 'număr de telefon'.",
+    "leave_modal": "Detail modal showing 'data învoirii', 'motiv', 'de când până când', 'alte mențiuni'.",
+    "setup_buttons": "A section in settings to 'Setup Bot Buttons action' which posts a persistent embed in Discord."
+  }
+}
