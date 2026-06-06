@@ -183,7 +183,18 @@ async def discord_login():
 
 
 @api.get("/auth/discord/callback")
-async def discord_callback(code: str, state: str):
+async def discord_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+):
+    # Discord returned an error (user canceled, redirect_uri mismatch, etc.)
+    if error or not code or not state:
+        reason = error or "missing_code"
+        logger.warning(f"Discord callback error: {reason} desc={error_description}")
+        return RedirectResponse(f"{FRONTEND_BASE_URL}/login?error={reason}")
+
     # Validate state
     found = await db.oauth_states.find_one_and_delete({"_id": state})
     if not found:
