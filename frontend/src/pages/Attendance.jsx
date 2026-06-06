@@ -155,6 +155,16 @@ export default function Attendance() {
     });
   };
 
+  const markUnmarkedAsAbsent = () => {
+    setStatusMap((prev) => {
+      const n = { ...prev };
+      members.forEach((m) => {
+        if (!n[m.discord_user_id]) n[m.discord_user_id] = "absent";
+      });
+      return n;
+    });
+  };
+
   const resetAll = () => {
     setStatusMap({});
   };
@@ -419,6 +429,15 @@ export default function Attendance() {
                   className="px-2 py-1 text-[10px] mono uppercase tracking-wider bg-red-500/10 text-red-300 border border-red-500/30 rounded hover:bg-red-500/20"
                 >
                   Toți absenți
+                </button>
+                <button
+                  onClick={markUnmarkedAsAbsent}
+                  disabled={members.length - totalMarked === 0}
+                  data-testid="attendance-mark-rest-absent"
+                  title="Marchează ca absenți toți membrii încă nemarcați"
+                  className="px-2 py-1 text-[10px] mono uppercase tracking-wider bg-amber-500/10 text-amber-300 border border-amber-500/30 rounded hover:bg-amber-500/20 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Restul absenți
                 </button>
                 <button
                   onClick={resetAll}
