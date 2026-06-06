@@ -38,6 +38,10 @@ DISCORD_API = "https://discord.com/api/v10"
 ADMINISTRATOR_PERM = 0x8
 MANAGE_GUILD_PERM = 0x20
 
+# Session TTL — long-lived sessions with sliding renewal so users stay logged in
+SESSION_TTL_DAYS = 365
+SESSION_COOKIE_MAX_AGE = 60 * 60 * 24 * SESSION_TTL_DAYS
+
 # DB
 mongo_client = AsyncIOMotorClient(MONGO_URL)
 db = mongo_client[DB_NAME]
@@ -138,11 +142,19 @@ async def get_session(session_id: Optional[str] = Cookie(default=None, alias="se
     sess = await db.sessions.find_one({"_id": session_id})
     if not sess:
         raise HTTPException(status_code=401, detail="Invalid session")
-    if datetime.fromisoformat(sess["expires_at"]) < datetime.now(timezone.utc):
+    now = datetime.now(timezone.utc)
+    if datetime.fromisoformat(sess["expires_at"]) < now:
         await db.sessions.delete_one({"_id": session_id})
         raise HTTPException(status_code=401, detail="Session expired")
     if not sess.get("is_admin"):
         raise HTTPException(status_code=403, detail="Admin access required")
+    # Sliding window: extend expiry on every authenticated call so active users stay logged in
+    new_expiry = (now + timedelta(days=SESSION_TTL_DAYS)).isoformat()
+    await db.sessions.update_one(
+        {"_id": session_id},
+        {"$set": {"expires_at": new_expiry, "last_seen_at": now.isoformat()}},
+    )
+    sess["expires_at"] = new_expiry
     return sess
 
 
@@ -259,7 +271,7 @@ async def discord_callback(
 
     # Create session
     session_id = secrets.token_urlsafe(32)
-    expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_TTL_DAYS)).isoformat()
     await db.sessions.insert_one({
         "_id": session_id,
         "discord_user_id": discord_user_id,
@@ -275,7 +287,7 @@ async def discord_callback(
     response.set_cookie(
         key="session_id",
         value=session_id,
-        max_age=60 * 60 * 24 * 7,
+        max_age=SESSION_COOKIE_MAX_AGE,
         httponly=True,
         secure=True,
         samesite="lax",
@@ -385,7 +397,7 @@ async def password_login(payload: PasswordLoginBody, response: Response):
 
     # Approved → create session
     session_id = secrets.token_urlsafe(32)
-    expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_TTL_DAYS)).isoformat()
     await db.sessions.insert_one({
         "_id": session_id,
         "discord_user_id": payload.discord_user_id,
@@ -399,7 +411,7 @@ async def password_login(payload: PasswordLoginBody, response: Response):
     response.set_cookie(
         key="session_id",
         value=session_id,
-        max_age=60 * 60 * 24 * 7,
+        max_age=SESSION_COOKIE_MAX_AGE,
         httponly=True,
         secure=True,
         samesite="lax",
