@@ -16,6 +16,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 import uuid
 
+from leave_status import get_leave_status
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
@@ -1742,6 +1744,25 @@ class AttendanceCreate(BaseModel):
     entries: List[AttendanceEntry]
 
 
+async def _active_leave_user_ids() -> set[str]:
+    """Returns the set of discord_user_id values that currently have an active leave."""
+    try:
+        docs = await db.leave_requests.find(
+            {"status": "approved", "deleted_at": {"$exists": False}},
+            {"_id": 0, "discord_user_id": 1, "data_invoirii": 1, "perioada": 1},
+        ).to_list(2000)
+    except Exception as e:
+        logger.warning(f"Could not fetch leaves for attendance tagging: {e}")
+        return set()
+    active: set[str] = set()
+    for d in docs:
+        if get_leave_status(d) == "active":
+            uid = d.get("discord_user_id")
+            if uid:
+                active.add(str(uid))
+    return active
+
+
 @api.post("/attendance")
 async def create_attendance(payload: AttendanceCreate, sess=Depends(get_session)):
     if not payload.entries:
@@ -1775,11 +1796,17 @@ async def create_attendance(payload: AttendanceCreate, sess=Depends(get_session)
     channel_result = None
     discord_message_id = None
     if payload.channel_id:
+        active_leave_ids = await _active_leave_user_ids()
+
         def name_of(e):
             return e.nume or e.discord_username or f"<@{e.discord_user_id}>"
 
-        present_lines = [f"• {name_of(e)} (<@{e.discord_user_id}>)" for e in present] or ["_— niciunul —_"]
-        absent_lines = [f"• {name_of(e)} (<@{e.discord_user_id}>)" for e in absent] or ["_— niciunul —_"]
+        def fmt(e):
+            tag = " *(învoit)*" if e.discord_user_id in active_leave_ids else ""
+            return f"• {name_of(e)} (<@{e.discord_user_id}>){tag}"
+
+        present_lines = [fmt(e) for e in present] or ["_— niciunul —_"]
+        absent_lines = [fmt(e) for e in absent] or ["_— niciunul —_"]
 
         # Trim to Discord field limit of 1024 chars
         def trim(lines):
@@ -1867,12 +1894,17 @@ async def update_attendance(report_id: str, payload: AttendanceUpdate, sess=Depe
         entries = updated.get("entries") or []
         present = [e for e in entries if e.get("status") == "present"]
         absent = [e for e in entries if e.get("status") == "absent"]
+        active_leave_ids = await _active_leave_user_ids()
 
         def name_of(e):
             return e.get("nume") or e.get("discord_username") or f"<@{e.get('discord_user_id')}>"
 
-        present_lines = [f"• {name_of(e)} (<@{e.get('discord_user_id')}>)" for e in present] or ["_— niciunul —_"]
-        absent_lines = [f"• {name_of(e)} (<@{e.get('discord_user_id')}>)" for e in absent] or ["_— niciunul —_"]
+        def fmt(e):
+            tag = " *(învoit)*" if e.get("discord_user_id") in active_leave_ids else ""
+            return f"• {name_of(e)} (<@{e.get('discord_user_id')}>){tag}"
+
+        present_lines = [fmt(e) for e in present] or ["_— niciunul —_"]
+        absent_lines = [fmt(e) for e in absent] or ["_— niciunul —_"]
 
         def trim(lines):
             text = "\n".join(lines)
