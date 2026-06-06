@@ -19,6 +19,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
+import httpx
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -65,6 +66,7 @@ class BotClient(discord.Client):
             self.loop.create_task(command_poller(self))
             self.loop.create_task(heartbeat_task(self))
             self.loop.create_task(reminder_task(self))
+            self.loop.create_task(keep_alive_task(self))
 
     async def on_member_join(self, member: discord.Member):
         if member.guild.id != DISCORD_GUILD_ID:
@@ -509,6 +511,26 @@ async def heartbeat_task(client_: BotClient):
         except Exception as e:
             log.warning(f"Heartbeat failed: {e}")
         await asyncio.sleep(10)
+
+
+# Self keep-alive — periodic ping to backend to keep service warm
+KEEP_ALIVE_INTERVAL = 5 * 60  # 5 minutes
+KEEP_ALIVE_URL = (os.environ.get("PUBLIC_BASE_URL") or "http://localhost:8001").rstrip("/") + "/api/"
+
+
+async def keep_alive_task(client_: BotClient):
+    """Pings the backend every 5 minutes so both services stay warm/active."""
+    log.info(f"Keep-alive task started → {KEEP_ALIVE_URL} every {KEEP_ALIVE_INTERVAL}s")
+    # Small initial delay so the backend is fully ready
+    await asyncio.sleep(30)
+    async with httpx.AsyncClient(timeout=10.0) as http:
+        while True:
+            try:
+                r = await http.get(KEEP_ALIVE_URL)
+                log.info(f"Keep-alive ping → {r.status_code}")
+            except Exception as e:
+                log.warning(f"Keep-alive ping failed: {e}")
+            await asyncio.sleep(KEEP_ALIVE_INTERVAL)
 
 
 # Reminder configuration
