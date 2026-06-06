@@ -80,7 +80,7 @@ export default function Overview() {
             Bun venit înapoi
           </div>
           <h1 className="text-4xl sm:text-5xl font-bold tracking-tight leading-[1.05]">
-            Salut, <span className="bg-gradient-to-r from-white via-neutral-200 to-neutral-500 bg-clip-text text-transparent">Gallardo</span>!
+            Salut, <span className="bg-gradient-to-r from-white via-neutral-200 to-neutral-500 bg-clip-text text-transparent">Los Varos</span>!
           </h1>
           <p className="text-sm text-neutral-500 mt-3 max-w-xl">
             Activitate live de pe serverul tău Discord. Datele se reîncarcă automat la fiecare 15 secunde.

@@ -85,6 +85,71 @@ class BotClient(discord.Client):
         except Exception as e:
             log.error(f"Failed to assign entry role: {e}")
 
+    async def on_member_remove(self, member: discord.Member):
+        """When a member leaves (or is kicked), mark their approved CV(s) as rejected."""
+        if member.guild.id != DISCORD_GUILD_ID:
+            return
+        try:
+            uid = str(member.id)
+            # Find any approved, non-deleted CVs for this user
+            existing = await db.cv_submissions.find_one({
+                "discord_user_id": uid,
+                "status": "approved",
+                "deleted_at": {"$exists": False},
+            })
+            if not existing:
+                return
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            res = await db.cv_submissions.update_many(
+                {
+                    "discord_user_id": uid,
+                    "status": "approved",
+                    "deleted_at": {"$exists": False},
+                },
+                {"$set": {
+                    "status": "rejected",
+                    "processed_at": now_iso,
+                    "processed_by": "bot:auto-leave",
+                    "removal_reason": "A părăsit serverul",
+                }},
+            )
+            log.info(f"on_member_remove: {member} left → {res.modified_count} CV(s) marked rejected")
+
+            # Log to log channel
+            settings = await db.settings.find_one({"_id": "main"}) or {}
+            log_channel_id = settings.get("log_channel_id")
+            if log_channel_id:
+                ch = member.guild.get_channel(int(log_channel_id))
+                if ch:
+                    try:
+                        embed = discord.Embed(
+                            title="👋 Membru a părăsit serverul",
+                            description=f"{member.mention} a fost scos automat din lista de membri.",
+                            color=0xEF4444,
+                            timestamp=datetime.now(timezone.utc),
+                        )
+                        embed.add_field(name="Discord", value=str(member), inline=True)
+                        embed.add_field(name="ID", value=uid, inline=True)
+                        await ch.send(embed=embed)
+                    except Exception as e:
+                        log.warning(f"Could not post leave log: {e}")
+
+            # Persist activity
+            try:
+                await db.activity_log.insert_one({
+                    "type": "member_auto_removed",
+                    "discord_user_id": uid,
+                    "discord_username": str(member),
+                    "ts": now_iso,
+                    "reason": "left_server",
+                })
+            except Exception:
+                pass
+        except Exception as e:
+            log.error(f"on_member_remove failed for {member}: {e}")
+
+
 
 client = BotClient()
 
@@ -105,10 +170,110 @@ class LeaveButtonView(discord.ui.View):
 
     @discord.ui.button(label="Cere învoire", style=discord.ButtonStyle.success, custom_id="leave_submit_btn", emoji="📅")
     async def submit_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(LeaveModal())
+        view = LeaveDatePickerView()
+        await interaction.response.send_message(
+            "📅 **Alege intervalul învoirii**\n"
+            "Selectează ziua și luna de început și de sfârșit, apoi apasă **Continuă**.",
+            view=view,
+            ephemeral=True,
+        )
 
 
-# ==================== Modals ====================
+RO_MONTH_NAMES = [
+    "Ianuarie", "Februarie", "Martie", "Aprilie", "Mai", "Iunie",
+    "Iulie", "August", "Septembrie", "Octombrie", "Noiembrie", "Decembrie",
+]
+RO_WEEKDAY_NAMES = ["Luni", "Marți", "Miercuri", "Joi", "Vineri", "Sâmbătă", "Duminică"]
+
+
+def format_ro_date(d: datetime) -> str:
+    return f"{d.day} {RO_MONTH_NAMES[d.month - 1]} {d.year}"
+
+
+def format_ro_date_short(d: datetime) -> str:
+    return f"{RO_WEEKDAY_NAMES[d.weekday()]}, {d.day} {RO_MONTH_NAMES[d.month - 1]}"
+
+
+class LeaveDatePickerView(discord.ui.View):
+    """Ephemeral picker: 25 consecutive day options for start + 25 for end."""
+
+    DAYS_AHEAD = 25  # Discord limit per select
+
+    def __init__(self):
+        super().__init__(timeout=300)
+        today = datetime.now(timezone.utc).date()
+        # Generate candidate dates: today + next 24 days
+        self.candidates = [today + timedelta(days=i) for i in range(self.DAYS_AHEAD)]
+        self.start_idx = 0  # default to today
+        self.end_idx = 0    # default to today (same-day leave)
+
+        self.start_select = self._make_select("start", default_idx=self.start_idx)
+        self.end_select = self._make_select("end", default_idx=self.end_idx)
+
+        self.add_item(self.start_select)
+        self.add_item(self.end_select)
+
+        continue_btn = discord.ui.Button(
+            label="Continuă — completează detalii",
+            style=discord.ButtonStyle.primary,
+            emoji="➡️",
+            row=2,
+        )
+        continue_btn.callback = self._on_continue
+        self.add_item(continue_btn)
+
+    def _make_select(self, prefix: str, default_idx: int) -> discord.ui.Select:
+        options = []
+        for i, d in enumerate(self.candidates):
+            label = format_ro_date_short(datetime(d.year, d.month, d.day))
+            description = f"{d.day:02d}.{d.month:02d}.{d.year}"
+            options.append(discord.SelectOption(
+                label=label[:100],
+                value=str(i),
+                description=description,
+                default=(i == default_idx),
+            ))
+        sel = discord.ui.Select(
+            placeholder=("Data început învoire" if prefix == "start" else "Data sfârșit învoire"),
+            options=options,
+            min_values=1,
+            max_values=1,
+            row=(0 if prefix == "start" else 1),
+        )
+
+        async def callback(interaction: discord.Interaction):
+            idx = int(sel.values[0])
+            if prefix == "start":
+                self.start_idx = idx
+                if self.end_idx < idx:
+                    self.end_idx = idx
+                    # Update end select defaults
+                    for opt in self.end_select.options:
+                        opt.default = (int(opt.value) == self.end_idx)
+            else:
+                self.end_idx = idx
+            for opt in sel.options:
+                opt.default = (int(opt.value) == idx)
+            await interaction.response.edit_message(view=self)
+
+        sel.callback = callback
+        return sel
+
+    async def _on_continue(self, interaction: discord.Interaction):
+        if self.end_idx < self.start_idx:
+            await interaction.response.send_message(
+                "❌ Data de sfârșit nu poate fi înainte de data de început.",
+                ephemeral=True,
+            )
+            return
+        start = self.candidates[self.start_idx]
+        end = self.candidates[self.end_idx]
+        start_label = format_ro_date(datetime(start.year, start.month, start.day))
+        end_label = format_ro_date(datetime(end.year, end.month, end.day))
+        await interaction.response.send_modal(LeaveModal(start_label=start_label, end_label=end_label))
+
+
+
 class CVModal(discord.ui.Modal, title="Depunere CV"):
     poza_buletin = discord.ui.TextInput(
         label="Poză buletin (link URL)",
@@ -136,11 +301,14 @@ class CVModal(discord.ui.Modal, title="Depunere CV"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Check if user has unlimited CV bypass (toggled via /cvtot)
+        bypass = await db.cv_bypass.find_one({"discord_user_id": str(interaction.user.id)})
+
         # Check existing CV (any status) — one CV per user lifetime, reset via /resetcv
         existing = await db.cv_submissions.find_one({
             "discord_user_id": str(interaction.user.id),
         })
-        if existing:
+        if existing and not bypass:
             status_text = {
                 "pending": "În așteptare — un administrator îl va analiza în curând.",
                 "approved": "Deja aprobat — ești membru cu drepturi depline.",
@@ -194,42 +362,74 @@ class CVModal(discord.ui.Modal, title="Depunere CV"):
                     log.warning(f"Could not post to log channel: {e}")
 
 
-class LeaveModal(discord.ui.Modal, title="Cerere Învoire"):
-    data_invoirii = discord.ui.TextInput(
-        label="Data învoirii",
-        placeholder="Ex: 15 Martie 2026",
-        required=True,
-        max_length=100,
-    )
-    motiv = discord.ui.TextInput(
-        label="Motivul învoirii",
-        placeholder="Scrie motivul...",
-        required=True,
-        style=discord.TextStyle.paragraph,
-        max_length=500,
-    )
-    perioada = discord.ui.TextInput(
-        label="De când până când",
-        placeholder="Ex: 15 Martie 10:00 - 17 Martie 18:00",
-        required=True,
-        max_length=200,
-    )
-    mentiuni = discord.ui.TextInput(
-        label="Alte mențiuni",
-        placeholder="Detalii suplimentare (opțional)",
-        required=False,
-        style=discord.TextStyle.paragraph,
-        max_length=500,
-    )
+class LeaveModal(discord.ui.Modal):
+    """Modal completing leave details after dates were picked. Built dynamically."""
+
+    def __init__(self, start_label: str, end_label: str):
+        super().__init__(title="Cerere Învoire — detalii")
+        self.start_label = start_label
+        self.end_label = end_label
+
+        self.ore_start = discord.ui.TextInput(
+            label="Oră început (opțional)",
+            placeholder="Ex: 10:00",
+            required=False,
+            max_length=10,
+        )
+        self.ore_end = discord.ui.TextInput(
+            label="Oră sfârșit (opțional)",
+            placeholder="Ex: 18:00",
+            required=False,
+            max_length=10,
+        )
+        self.motiv = discord.ui.TextInput(
+            label="Motivul învoirii",
+            placeholder="Scrie motivul...",
+            required=True,
+            style=discord.TextStyle.paragraph,
+            max_length=500,
+        )
+        self.mentiuni = discord.ui.TextInput(
+            label="Alte mențiuni (opțional)",
+            placeholder="Detalii suplimentare",
+            required=False,
+            style=discord.TextStyle.paragraph,
+            max_length=500,
+        )
+
+        self.add_item(self.ore_start)
+        self.add_item(self.ore_end)
+        self.add_item(self.motiv)
+        self.add_item(self.mentiuni)
 
     async def on_submit(self, interaction: discord.Interaction):
+        ore_start = str(self.ore_start.value).strip() if self.ore_start.value else ""
+        ore_end = str(self.ore_end.value).strip() if self.ore_end.value else ""
+
+        # Build human-readable strings
+        if self.start_label == self.end_label:
+            data_text = self.start_label
+        else:
+            data_text = f"{self.start_label} – {self.end_label}"
+
+        perioada_parts = []
+        if ore_start:
+            perioada_parts.append(f"{self.start_label} {ore_start}")
+        else:
+            perioada_parts.append(self.start_label)
+        if ore_end:
+            perioada_parts.append(f"{self.end_label} {ore_end}")
+        else:
+            perioada_parts.append(self.end_label)
+        perioada_text = " – ".join(perioada_parts)
+
         doc = {
             "id": str(uuid.uuid4()),
             "discord_user_id": str(interaction.user.id),
             "discord_username": str(interaction.user),
-            "data_invoirii": str(self.data_invoirii.value),
+            "data_invoirii": data_text,
             "motiv": str(self.motiv.value),
-            "perioada": str(self.perioada.value),
+            "perioada": perioada_text,
             "mentiuni": str(self.mentiuni.value) if self.mentiuni.value else "",
             "status": "pending",
             "submitted_at": datetime.now(timezone.utc).isoformat(),
@@ -238,10 +438,10 @@ class LeaveModal(discord.ui.Modal, title="Cerere Învoire"):
         }
         await db.leave_requests.insert_one(doc)
         await interaction.response.send_message(
-            "✅ Cererea de învoire a fost trimisă! Vei fi notificat când va fi procesată.",
+            f"✅ Cerere trimisă!\n📅 **{data_text}**\n⏰ {perioada_text}",
             ephemeral=True,
         )
-        log.info(f"Leave request submitted by {interaction.user}")
+        log.info(f"Leave request submitted by {interaction.user}: {data_text}")
         settings = await db.settings.find_one({"_id": "main"})
         if settings and settings.get("log_channel_id"):
             ch = client.get_channel(int(settings["log_channel_id"]))
@@ -252,8 +452,8 @@ class LeaveModal(discord.ui.Modal, title="Cerere Învoire"):
                     timestamp=datetime.now(timezone.utc),
                 )
                 embed.add_field(name="Utilizator", value=interaction.user.mention, inline=False)
-                embed.add_field(name="Data", value=str(self.data_invoirii.value), inline=True)
-                embed.add_field(name="Perioada", value=str(self.perioada.value), inline=True)
+                embed.add_field(name="Data", value=data_text, inline=True)
+                embed.add_field(name="Perioada", value=perioada_text, inline=True)
                 embed.add_field(name="Motiv", value=str(self.motiv.value), inline=False)
                 if self.mentiuni.value:
                     embed.add_field(name="Alte mențiuni", value=str(self.mentiuni.value), inline=False)
@@ -894,8 +1094,8 @@ def register_slash_commands(tree: app_commands.CommandTree):
         # DM the user
         try:
             await user.send(
-                f"🔄 **CV-ul tău a fost resetat** de un administrator. "
-                f"Poți depune un CV nou folosind butonul din serverul Discord."
+                "🔄 **CV-ul tău a fost resetat** de un administrator. "
+                "Poți depune un CV nou folosind butonul din serverul Discord."
             )
         except Exception:
             pass
@@ -929,6 +1129,86 @@ def register_slash_commands(tree: app_commands.CommandTree):
             msg += f"\nRoluri: {', '.join(role_actions)}."
         await interaction.response.send_message(msg, ephemeral=True)
         log.info(f"CV reset by {interaction.user} for {user}")
+
+    @tree.command(
+        name="cvtot",
+        description="Activează/dezactivează permisiunea de a depune CV-uri nelimitate (admin only)",
+    )
+    @app_commands.describe(
+        user="Utilizatorul căruia să-i activezi bypass-ul (opțional — implicit tu)"
+    )
+    async def cvtot(interaction: discord.Interaction, user: discord.Member = None):
+        if not isinstance(interaction.user, discord.Member) or not is_admin_member(interaction.user):
+            await interaction.response.send_message(
+                "❌ Doar administratorii pot folosi această comandă.", ephemeral=True
+            )
+            return
+
+        target = user or interaction.user
+        target_id = str(target.id)
+
+        existing = await db.cv_bypass.find_one({"discord_user_id": target_id})
+        if existing:
+            # Toggle OFF
+            await db.cv_bypass.delete_one({"discord_user_id": target_id})
+            enabled = False
+        else:
+            # Toggle ON
+            await db.cv_bypass.insert_one({
+                "discord_user_id": target_id,
+                "username": str(target),
+                "granted_by": str(interaction.user),
+                "granted_by_id": str(interaction.user.id),
+                "granted_at": datetime.now(timezone.utc).isoformat(),
+            })
+            enabled = True
+
+        # DM target user (only if it's not the admin themselves)
+        if target.id != interaction.user.id:
+            try:
+                if enabled:
+                    await target.send(
+                        "♾️ **Ți-a fost activat modul CV nelimitat!**\n"
+                        "Poți acum depune oricâte CV-uri vrei pe server, fără restricții. "
+                        f"Activat de **{interaction.user}**."
+                    )
+                else:
+                    await target.send(
+                        "🔒 **Modul CV nelimitat a fost dezactivat.**\n"
+                        f"Dezactivat de **{interaction.user}**."
+                    )
+            except Exception:
+                pass
+
+        # Log to log channel
+        settings = await db.settings.find_one({"_id": "main"}) or {}
+        if settings.get("log_channel_id"):
+            log_ch = interaction.guild.get_channel(int(settings["log_channel_id"]))
+            if log_ch:
+                embed = discord.Embed(
+                    title=("♾️ CV Nelimitat — ACTIVAT" if enabled else "🔒 CV Nelimitat — DEZACTIVAT"),
+                    color=(0x10B981 if enabled else 0x6366F1),
+                    timestamp=datetime.now(timezone.utc),
+                )
+                embed.add_field(name="Utilizator", value=target.mention, inline=True)
+                embed.add_field(name="Acțiune de", value=interaction.user.mention, inline=True)
+                try:
+                    await log_ch.send(embed=embed)
+                except Exception:
+                    pass
+
+        # Ephemeral reply
+        if enabled:
+            msg = (
+                f"✅ **CV nelimitat ACTIVAT** pentru {target.mention}.\n"
+                f"Poate depune oricâte CV-uri vrea. Rulează din nou `/cvtot` pe el ca să dezactivezi."
+            )
+        else:
+            msg = f"🔒 **CV nelimitat DEZACTIVAT** pentru {target.mention}."
+        await interaction.response.send_message(msg, ephemeral=True)
+        log.info(f"/cvtot used by {interaction.user} on {target} → enabled={enabled}")
+
+
 
     @tree.command(name="amenda", description="Acordă o amendă unui utilizator (admin only)")
     @app_commands.describe(user="Utilizatorul căruia îi acorzi amenda")
@@ -1064,6 +1344,8 @@ def register_slash_commands(tree: app_commands.CommandTree):
                 value=(
                     "`/resetcv @user` — resetează CV-ul unui utilizator, îi readuce rolul "
                     "de intrare și îi permite să depună din nou.\n\n"
+                    "`/cvtot [@user]` — activează/dezactivează depunerea de CV-uri "
+                    "nelimitate pentru un utilizator (sau pentru tine, dacă nu specifici).\n\n"
                     "`/amenda @user` — deschide formular pentru a acorda o amendă "
                     "(Rank, Motiv, Sumă). Botul trimite DM utilizatorului automat.\n\n"
                     "`/sterge-amenda <ID>` — șterge o amendă acordată greșit (folosește ID-ul "

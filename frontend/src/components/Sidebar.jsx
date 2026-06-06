@@ -1,5 +1,5 @@
 import { NavLink } from "react-router-dom";
-import { Settings, FileText, CalendarDays, LayoutDashboard, LogOut, Bot, AlertTriangle, Trash2, Users } from "lucide-react";
+import { Settings, FileText, CalendarDays, LayoutDashboard, LogOut, Bot, AlertTriangle, Trash2, Users, UserCheck, ClipboardList, ClipboardCheck, MapPin, ShieldCheck } from "lucide-react";
 import { useAuth } from "../contexts/AuthContext";
 import { useNotifications } from "../contexts/NotificationsContext";
 
@@ -8,9 +8,14 @@ const links = [
   { to: "/dashboard/cvs", label: "Depuneri CV", icon: FileText, testId: "nav-cvs", badgeKey: "cv" },
   { to: "/dashboard/leaves", label: "Cereri Învoire", icon: CalendarDays, testId: "nav-leaves", badgeKey: "leaves" },
   { to: "/dashboard/fines", label: "Amenzi", icon: AlertTriangle, testId: "nav-fines", badgeKey: null },
+  { to: "/dashboard/members", label: "Membrii", icon: UserCheck, testId: "nav-members", badgeKey: null },
+  { to: "/dashboard/tasks", label: "Task săptămânal", icon: ClipboardList, testId: "nav-tasks", badgeKey: null },
+  { to: "/dashboard/attendance", label: "Prezențe", icon: ClipboardCheck, testId: "nav-attendance", badgeKey: null },
+  { to: "/dashboard/actions", label: "Acțiuni", icon: MapPin, testId: "nav-actions", badgeKey: null },
   { to: "/dashboard/settings", label: "Setări", icon: Settings, testId: "nav-settings", badgeKey: null },
   { to: "/dashboard/trash", label: "Coș de gunoi", icon: Trash2, testId: "nav-trash", badgeKey: null },
   { to: "/dashboard/users", label: "Persoane conectate", icon: Users, testId: "nav-users", badgeKey: null },
+  { to: "/dashboard/access-approvals", label: "Aprobare persoane conectate", icon: ShieldCheck, testId: "nav-approvals", badgeKey: null },
 ];
 
 export const Sidebar = () => {

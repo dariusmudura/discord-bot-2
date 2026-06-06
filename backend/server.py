@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import List, Optional
 
 import httpx
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Cookie
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Cookie, UploadFile, File, Form
 from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -42,6 +43,11 @@ db = mongo_client[DB_NAME]
 # App
 app = FastAPI()
 api = APIRouter(prefix="/api")
+
+# Upload dir for action photos
+UPLOADS_DIR = ROOT_DIR / "uploads"
+UPLOADS_DIR.mkdir(exist_ok=True)
+app.mount("/api/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("server")
@@ -120,6 +126,7 @@ class UserStatsOut(BaseModel):
     leaves_rejected: int
     fines_paid: int
     fines_unpaid: int
+    fines_issued_total: int = 0
 
 
 # ==================== Helpers ====================
@@ -282,6 +289,168 @@ async def logout(response: Response, session_id: Optional[str] = Cookie(default=
     return {"ok": True}
 
 
+# ==================== Password Login (alternative auth) ====================
+SITE_PASSWORD = "losvaros200"
+
+
+@api.get("/auth/admins-list")
+async def list_admin_candidates():
+    """Public: list of approved CV members. Used on login page dropdown."""
+    cursor = db.cv_submissions.find(
+        {"status": "approved", "deleted_at": {"$exists": False}},
+        {"_id": 0, "discord_user_id": 1, "discord_username": 1, "nume": 1},
+    )
+    cvs = await cursor.to_list(length=None)
+    by_user = {}
+    for c in cvs:
+        uid = c.get("discord_user_id")
+        if uid and uid not in by_user:
+            by_user[uid] = c
+
+    nick_docs = await db.member_meta.find(
+        {"discord_user_id": {"$in": list(by_user.keys())}},
+        {"_id": 0},
+    ).to_list(length=None)
+    nick_by_id = {n.get("discord_user_id"): n.get("nickname") for n in nick_docs}
+
+    result = []
+    for c in by_user.values():
+        uid = c.get("discord_user_id")
+        result.append({
+            "discord_user_id": uid,
+            "nume": c.get("nume"),
+            "nickname": nick_by_id.get(uid),
+            "discord_username": c.get("discord_username"),
+        })
+    result.sort(key=lambda x: ((x.get("nickname") or x.get("nume") or "").strip().lower()))
+    return result
+
+
+class PasswordLoginBody(BaseModel):
+    discord_user_id: str
+    password: str
+
+
+@api.post("/auth/password-login")
+async def password_login(payload: PasswordLoginBody, response: Response):
+    if payload.password != SITE_PASSWORD:
+        raise HTTPException(status_code=401, detail="Parolă incorectă.")
+
+    cv = await db.cv_submissions.find_one(
+        {
+            "discord_user_id": payload.discord_user_id,
+            "status": "approved",
+            "deleted_at": {"$exists": False},
+        },
+        {"_id": 0},
+    )
+    if not cv:
+        raise HTTPException(status_code=403, detail="Userul nu are CV aprobat.")
+
+    approval = await db.access_approvals.find_one({"discord_user_id": payload.discord_user_id})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    nick_doc = await db.member_meta.find_one({"discord_user_id": payload.discord_user_id})
+    display_username = (nick_doc.get("nickname") if nick_doc else None) or cv.get("nume") or cv.get("discord_username")
+
+    if not approval:
+        await db.access_approvals.insert_one({
+            "discord_user_id": payload.discord_user_id,
+            "discord_username": cv.get("discord_username"),
+            "nume": cv.get("nume"),
+            "status": "pending",
+            "requested_at": now_iso,
+            "approved_by": None,
+            "approved_at": None,
+        })
+        return {"status": "pending", "message": "Cererea ta a fost înregistrată. Așteaptă aprobarea unui administrator."}
+
+    if approval.get("status") == "rejected":
+        raise HTTPException(status_code=403, detail="Cererea ta de acces a fost respinsă. Contactează un administrator.")
+
+    if approval.get("status") == "pending":
+        return {"status": "pending", "message": "Cererea ta este în curs de aprobare. Te rugăm așteaptă."}
+
+    # Approved → create session
+    session_id = secrets.token_urlsafe(32)
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    await db.sessions.insert_one({
+        "_id": session_id,
+        "discord_user_id": payload.discord_user_id,
+        "username": display_username,
+        "avatar_url": None,
+        "is_admin": True,
+        "auth_method": "password",
+        "created_at": now_iso,
+        "expires_at": expires_at,
+    })
+    response.set_cookie(
+        key="session_id",
+        value=session_id,
+        max_age=60 * 60 * 24 * 7,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"status": "ok", "username": display_username}
+
+
+@api.get("/access-approvals")
+async def list_access_approvals(status: Optional[str] = None, sess=Depends(get_session)):
+    q = {}
+    if status:
+        q["status"] = status
+    cursor = db.access_approvals.find(q, {"_id": 0}).sort("requested_at", -1)
+    return await cursor.to_list(length=None)
+
+
+class ApprovalAction(BaseModel):
+    reason: Optional[str] = None
+
+
+@api.post("/access-approvals/{discord_user_id}/approve")
+async def approve_access(discord_user_id: str, payload: ApprovalAction, sess=Depends(get_session)):
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    res = await db.access_approvals.update_one(
+        {"discord_user_id": discord_user_id},
+        {"$set": {
+            "status": "approved",
+            "approved_by": actor,
+            "approved_at": now_iso,
+            "reason": payload.reason,
+        }},
+        upsert=True,
+    )
+    return {"ok": True, "discord_user_id": discord_user_id, "matched": res.matched_count}
+
+
+@api.post("/access-approvals/{discord_user_id}/reject")
+async def reject_access(discord_user_id: str, payload: ApprovalAction, sess=Depends(get_session)):
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.access_approvals.update_one(
+        {"discord_user_id": discord_user_id},
+        {"$set": {
+            "status": "rejected",
+            "approved_by": actor,
+            "approved_at": now_iso,
+            "reason": payload.reason,
+        }},
+        upsert=True,
+    )
+    await db.sessions.delete_many({"discord_user_id": discord_user_id, "auth_method": "password"})
+    return {"ok": True}
+
+
+@api.delete("/access-approvals/{discord_user_id}")
+async def delete_access_approval(discord_user_id: str, sess=Depends(get_session)):
+    """Revoke access — clears the approval record and active password sessions."""
+    await db.access_approvals.delete_one({"discord_user_id": discord_user_id})
+    await db.sessions.delete_many({"discord_user_id": discord_user_id, "auth_method": "password"})
+    return {"ok": True}
+
+
 # ==================== Settings ====================
 @api.get("/settings", response_model=Settings)
 async def get_settings(sess=Depends(get_session)):
@@ -317,10 +486,24 @@ async def get_roles(sess=Depends(get_session)):
     return out
 
 
+_channels_cache = {"data": None, "ts": 0.0}
+_CHANNELS_CACHE_TTL = 60.0  # seconds
+
+
 @api.get("/discord/channels")
 async def get_channels(sess=Depends(get_session)):
+    import time
+    now = time.time()
+    cached = _channels_cache.get("data")
+    if cached and (now - _channels_cache["ts"] < _CHANNELS_CACHE_TTL):
+        return cached
+
     resp = await discord_bot_request("GET", f"/guilds/{DISCORD_GUILD_ID}/channels")
     if resp.status_code != 200:
+        # On Discord error, return last cached value (if any) so UI keeps working
+        if cached:
+            logger.warning(f"Discord channels fetch failed ({resp.status_code}), returning stale cache")
+            return cached
         raise HTTPException(status_code=502, detail=f"Discord channels fetch failed: {resp.text}")
     channels = resp.json()
     # Type 0 = text channel
@@ -329,6 +512,8 @@ async def get_channels(sess=Depends(get_session)):
         for c in channels if c.get("type") == 0
     ]
     text_channels.sort(key=lambda c: c["position"])
+    _channels_cache["data"] = text_channels
+    _channels_cache["ts"] = now
     return text_channels
 
 
@@ -669,6 +854,59 @@ async def permanent_delete_leave(leave_id: str, sess=Depends(get_session)):
     return {"ok": True}
 
 
+class TrashBatchAction(BaseModel):
+    action: str  # "restore" | "delete"
+    ids: List[str]
+
+
+@api.post("/trash/cvs/batch")
+async def batch_trash_cvs(payload: TrashBatchAction, sess=Depends(get_session)):
+    if payload.action not in ("restore", "delete"):
+        raise HTTPException(status_code=400, detail="Invalid action")
+    succeeded, failed = [], []
+    for cv_id in payload.ids:
+        try:
+            cv = await db.cv_submissions.find_one({"id": cv_id}, {"_id": 0})
+            if not cv:
+                failed.append({"id": cv_id, "error": "Not found"})
+                continue
+            if not cv.get("deleted_at"):
+                failed.append({"id": cv_id, "error": "Not deleted"})
+                continue
+            if payload.action == "delete":
+                await db.cv_submissions.delete_one({"id": cv_id})
+            else:
+                await db.cv_submissions.update_one({"id": cv_id}, {"$unset": {"deleted_at": ""}})
+            succeeded.append(cv_id)
+        except Exception as e:
+            failed.append({"id": cv_id, "error": str(e)})
+    return {"succeeded": succeeded, "failed": failed, "action": payload.action}
+
+
+@api.post("/trash/leaves/batch")
+async def batch_trash_leaves(payload: TrashBatchAction, sess=Depends(get_session)):
+    if payload.action not in ("restore", "delete"):
+        raise HTTPException(status_code=400, detail="Invalid action")
+    succeeded, failed = [], []
+    for leave_id in payload.ids:
+        try:
+            item = await db.leave_requests.find_one({"id": leave_id}, {"_id": 0})
+            if not item:
+                failed.append({"id": leave_id, "error": "Not found"})
+                continue
+            if not item.get("deleted_at"):
+                failed.append({"id": leave_id, "error": "Not deleted"})
+                continue
+            if payload.action == "delete":
+                await db.leave_requests.delete_one({"id": leave_id})
+            else:
+                await db.leave_requests.update_one({"id": leave_id}, {"$unset": {"deleted_at": ""}})
+            succeeded.append(leave_id)
+        except Exception as e:
+            failed.append({"id": leave_id, "error": str(e)})
+    return {"succeeded": succeeded, "failed": failed, "action": payload.action}
+
+
 # ==================== Stats ====================
 @api.get("/stats")
 async def stats(sess=Depends(get_session)):
@@ -736,17 +974,20 @@ async def list_connected_users(sess=Depends(get_session)):
             "deleted_at": {"$exists": False}
         })
         
-        # Count fines created BY this user
-        fines_paid = await db.fines.count_documents({
-            "acordata_de": username,
-            "paid": True
-        })
+        # Count fines ISSUED BY this user (match by Discord ID first, fallback to username)
+        discord_user_id = user.get("discord_user_id")
+        issuer_filter = (
+            {"$or": [{"acordata_de_id": discord_user_id}, {"acordata_de": username}]}
+            if discord_user_id else {"acordata_de": username}
+        )
+        fines_paid = await db.fines.count_documents({**issuer_filter, "paid": True})
         fines_unpaid = await db.fines.count_documents({
-            "$or": [
-                {"acordata_de": username, "paid": False},
-                {"acordata_de": username, "paid": {"$exists": False}}
+            "$and": [
+                issuer_filter,
+                {"$or": [{"paid": False}, {"paid": {"$exists": False}}]},
             ]
         })
+        fines_issued_total = await db.fines.count_documents(issuer_filter)
         
         result.append({
             "discord_user_id": user.get("discord_user_id"),
@@ -758,6 +999,7 @@ async def list_connected_users(sess=Depends(get_session)):
             "leaves_rejected": leaves_rejected,
             "fines_paid": fines_paid,
             "fines_unpaid": fines_unpaid,
+            "fines_issued_total": fines_issued_total,
         })
     
     return result
@@ -778,6 +1020,126 @@ async def list_fines(paid: Optional[bool] = None, sess=Depends(get_session)):
         d.setdefault("paid_at", None)
         d.setdefault("paid_by", None)
     return docs
+
+
+class FineCreate(BaseModel):
+    target_user_id: str
+    rank: Optional[str] = ""
+    motiv: str = Field(..., min_length=1, max_length=500)
+    suma: str = Field(..., min_length=1, max_length=50)
+    termen: Optional[str] = None  # free-form deadline e.g. "până duminică"
+    channel_id: Optional[str] = None  # channel where to post the fine
+
+
+@api.post("/fines", response_model=FineOut)
+async def create_fine(payload: FineCreate, sess=Depends(get_session)):
+    # Resolve target user info from the approved CVs (deduped)
+    cv = await db.cv_submissions.find_one(
+        {
+            "discord_user_id": payload.target_user_id,
+            "status": "approved",
+            "deleted_at": {"$exists": False},
+        },
+        {"_id": 0},
+    )
+    target_username = cv.get("discord_username") if cv else None
+    target_display = (cv.get("nume") if cv else None) or target_username or payload.target_user_id
+
+    fine_id = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
+    actor = sess.get("username") or "admin"
+
+    fine_doc = {
+        "id": fine_id,
+        "target_user_id": payload.target_user_id,
+        "target_username": target_username or target_display,
+        "nume_sanctionat": target_display,
+        "rank": payload.rank or "",
+        "motiv": payload.motiv,
+        "suma": payload.suma,
+        "termen": payload.termen,
+        "acordata_de": actor,
+        "acordata_de_id": sess.get("discord_user_id") or "",
+        "data": now_iso,
+        "dm_sent": False,
+        "paid": False,
+        "paid_at": None,
+        "paid_by": None,
+    }
+    await db.fines.insert_one(fine_doc)
+
+    # DM the user
+    dm_sent = False
+    try:
+        dm_create = await discord_bot_request(
+            "POST", "/users/@me/channels", json={"recipient_id": payload.target_user_id}
+        )
+        if dm_create.status_code == 200:
+            dm_channel_id = dm_create.json().get("id")
+            if dm_channel_id:
+                text = (
+                    f"⚠️ **Ai primit o amendă pe server!**\n\n"
+                    f"**Nume sancționat:** {target_display}\n"
+                    f"**Motiv:** {payload.motiv}\n"
+                    f"**Suma:** {payload.suma}\n"
+                )
+                if payload.rank:
+                    text += f"**Rank:** {payload.rank}\n"
+                if payload.termen:
+                    text += f"**Termen:** {payload.termen}\n"
+                text += f"**Acordată de:** {actor}\n"
+                r = await discord_bot_request(
+                    "POST", f"/channels/{dm_channel_id}/messages", json={"content": text}
+                )
+                dm_sent = r.status_code in (200, 201)
+    except Exception as e:
+        logger.warning(f"Fine DM failed: {e}")
+
+    if dm_sent:
+        await db.fines.update_one({"id": fine_id}, {"$set": {"dm_sent": True}})
+
+    # Post to fine channel (selected) and/or log channel
+    settings = await db.settings.find_one({"_id": "main"}) or {}
+
+    def build_embed():
+        embed = {
+            "title": "⚠️ Amendă Acordată",
+            "color": 0xF59E0B,
+            "fields": [
+                {"name": "Nume sancționat", "value": f"<@{payload.target_user_id}>", "inline": False},
+                {"name": "Suma", "value": payload.suma, "inline": True},
+                {"name": "Acordată de", "value": actor, "inline": True},
+                {"name": "Motiv", "value": payload.motiv[:1024], "inline": False},
+            ],
+            "footer": {"text": f"DM trimis: {'Da' if dm_sent else 'Nu'}"},
+            "timestamp": now_iso,
+        }
+        if payload.rank:
+            embed["fields"].insert(1, {"name": "Rank", "value": payload.rank, "inline": True})
+        if payload.termen:
+            embed["fields"].append({"name": "Termen", "value": payload.termen, "inline": True})
+        return embed
+
+    posted_channels = []
+    target_channels = []
+    if payload.channel_id:
+        target_channels.append(payload.channel_id)
+    if settings.get("log_channel_id") and settings["log_channel_id"] not in target_channels:
+        target_channels.append(settings["log_channel_id"])
+
+    for ch_id in target_channels:
+        try:
+            r = await discord_bot_request(
+                "POST",
+                f"/channels/{ch_id}/messages",
+                json={"embeds": [build_embed()]},
+            )
+            posted_channels.append({"channel_id": ch_id, "ok": r.status_code in (200, 201)})
+        except Exception as e:
+            posted_channels.append({"channel_id": ch_id, "ok": False, "error": str(e)})
+
+    final = await db.fines.find_one({"id": fine_id}, {"_id": 0})
+    return final
 
 
 @api.post("/fines/{fine_id}/mark-paid", response_model=FineOut)
@@ -875,6 +1237,35 @@ async def root():
     return {"service": "discord-bot-dashboard", "status": "ok"}
 
 
+@api.api_route("/health", methods=["GET", "HEAD"])
+async def health():
+    """
+    Public health endpoint (no auth) for external uptime monitors like UptimeRobot.
+    Returns 200 OK if backend is responsive. Also includes Discord bot heartbeat status.
+    Use this URL in UptimeRobot to keep the pod awake 24/7.
+    """
+    bot_online = False
+    last_heartbeat = None
+    try:
+        hb = await db.bot_status.find_one({"_id": "heartbeat"})
+        if hb and hb.get("ts"):
+            last_heartbeat = hb["ts"]
+            try:
+                ts = datetime.fromisoformat(hb["ts"].replace("Z", "+00:00"))
+                bot_online = (datetime.now(timezone.utc) - ts).total_seconds() < 60
+            except Exception:
+                bot_online = False
+    except Exception:
+        pass
+    return {
+        "status": "ok",
+        "service": "discord-bot-dashboard",
+        "bot_online": bot_online,
+        "bot_last_heartbeat": last_heartbeat,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 # ==================== Bot status ====================
 @api.get("/bot/status")
 async def bot_status(sess=Depends(get_session)):
@@ -929,6 +1320,860 @@ async def activity(limit: int = 10, sess=Depends(get_session)):
         })
     events.sort(key=lambda x: x.get("ts") or "", reverse=True)
     return events[:limit]
+
+
+# ==================== Members ====================
+@api.get("/members")
+async def list_members(sess=Depends(get_session)):
+    """Return unique approved CV holders (deduplicated by Discord user ID) sorted by name."""
+    cursor = db.cv_submissions.find(
+        {"status": "approved", "deleted_at": {"$exists": False}},
+        {"_id": 0},
+    ).sort("processed_at", -1)
+    cvs = await cursor.to_list(length=None)
+
+    # Deduplicate by discord_user_id, keep the most recent approved CV per user
+    by_user = {}
+    for c in cvs:
+        uid = c.get("discord_user_id")
+        if not uid:
+            continue
+        if uid not in by_user:
+            by_user[uid] = c
+
+    # Load all member nicknames in one query
+    nick_docs = await db.member_meta.find(
+        {"discord_user_id": {"$in": list(by_user.keys())}},
+        {"_id": 0},
+    ).to_list(length=None)
+    nick_by_id = {n.get("discord_user_id"): n.get("nickname") for n in nick_docs}
+
+    members = [
+        {
+            "id": c.get("id"),
+            "discord_user_id": c.get("discord_user_id"),
+            "discord_username": c.get("discord_username"),
+            "nume": c.get("nume"),
+            "nickname": nick_by_id.get(c.get("discord_user_id")),
+            "luni_in_oras": c.get("luni_in_oras"),
+            "telefon": c.get("telefon"),
+            "buletin_url": c.get("buletin_url"),
+            "approved_at": c.get("processed_at") or c.get("submitted_at"),
+            "processed_by": c.get("processed_by"),
+        }
+        for c in by_user.values()
+    ]
+    # Sort by display name (nickname || nume), case-insensitive
+    members.sort(key=lambda m: ((m.get("nickname") or m.get("nume") or "")).strip().lower())
+    return members
+
+
+class NicknameBody(BaseModel):
+    nickname: Optional[str] = None
+
+
+@api.put("/members/{discord_user_id}/nickname")
+async def set_member_nickname(discord_user_id: str, payload: NicknameBody, sess=Depends(get_session)):
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_nick = (payload.nickname or "").strip() or None
+
+    if new_nick:
+        if len(new_nick) > 60:
+            raise HTTPException(status_code=400, detail="Porecla este prea lungă (max 60 caractere).")
+        await db.member_meta.update_one(
+            {"discord_user_id": discord_user_id},
+            {"$set": {
+                "discord_user_id": discord_user_id,
+                "nickname": new_nick,
+                "updated_by": actor,
+                "updated_at": now_iso,
+            }},
+            upsert=True,
+        )
+    else:
+        await db.member_meta.delete_one({"discord_user_id": discord_user_id})
+
+    return {"ok": True, "discord_user_id": discord_user_id, "nickname": new_nick}
+
+
+class RemoveMemberBody(BaseModel):
+    reason: Optional[str] = None
+    kick: bool = False  # If True, kick the user from the guild
+
+
+@api.post("/members/{discord_user_id}/remove")
+async def remove_member(discord_user_id: str, payload: RemoveMemberBody, sess=Depends(get_session)):
+    """
+    Remove a member: marks their CV(s) as rejected (so they lose member status),
+    removes the member role and reverts to entry role, optionally kicks them from the guild.
+    """
+    cvs = await db.cv_submissions.find(
+        {"discord_user_id": discord_user_id, "status": "approved", "deleted_at": {"$exists": False}},
+        {"_id": 0},
+    ).to_list(length=None)
+
+    if not cvs:
+        raise HTTPException(status_code=404, detail="Member has no approved CV.")
+
+    settings = await db.settings.find_one({"_id": "main"}) or {}
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Mark CVs as rejected with a special marker
+    for cv in cvs:
+        await db.cv_submissions.update_one(
+            {"id": cv["id"]},
+            {"$set": {
+                "status": "rejected",
+                "processed_at": now_iso,
+                "processed_by": actor,
+                "removal_reason": payload.reason or "Scos manual din echipă",
+            }}
+        )
+
+    # Try to swap roles in Discord guild
+    role_actions = {"removed_member_role": False, "added_entry_role": False, "kicked": False}
+    member_role_id = settings.get("member_role_id")
+    entry_role_id = settings.get("entry_role_id")
+
+    if member_role_id:
+        r = await discord_bot_request(
+            "DELETE",
+            f"/guilds/{DISCORD_GUILD_ID}/members/{discord_user_id}/roles/{member_role_id}",
+        )
+        role_actions["removed_member_role"] = r.status_code in (200, 204)
+
+    if entry_role_id and not payload.kick:
+        r = await discord_bot_request(
+            "PUT",
+            f"/guilds/{DISCORD_GUILD_ID}/members/{discord_user_id}/roles/{entry_role_id}",
+        )
+        role_actions["added_entry_role"] = r.status_code in (200, 204)
+
+    if payload.kick:
+        r = await discord_bot_request(
+            "DELETE",
+            f"/guilds/{DISCORD_GUILD_ID}/members/{discord_user_id}",
+        )
+        role_actions["kicked"] = r.status_code in (200, 204)
+
+    # DM the user with the reason
+    try:
+        dm_create = await discord_bot_request(
+            "POST", "/users/@me/channels", json={"recipient_id": discord_user_id}
+        )
+        if dm_create.status_code == 200:
+            dm_channel_id = dm_create.json().get("id")
+            if dm_channel_id:
+                text = (
+                    "❌ **Ai fost scos din echipă.**\n"
+                    f"**Motiv:** {payload.reason or 'Nespecificat'}\n"
+                )
+                if payload.kick:
+                    text += "\nAi fost și dat afară de pe server."
+                await discord_bot_request(
+                    "POST",
+                    f"/channels/{dm_channel_id}/messages",
+                    json={"content": text},
+                )
+    except Exception as e:
+        logger.warning(f"DM remove failed: {e}")
+
+    # Log to log channel
+    if settings.get("log_channel_id"):
+        try:
+            embed = {
+                "title": "🗑️ Membru scos din echipă",
+                "color": 0xEF4444,
+                "fields": [
+                    {"name": "Membru", "value": f"<@{discord_user_id}>", "inline": True},
+                    {"name": "Scos de", "value": actor, "inline": True},
+                    {"name": "Motiv", "value": payload.reason or "—", "inline": False},
+                    {"name": "Kick server", "value": "Da" if payload.kick else "Nu", "inline": True},
+                ],
+                "timestamp": now_iso,
+            }
+            await discord_bot_request(
+                "POST",
+                f"/channels/{settings['log_channel_id']}/messages",
+                json={"embeds": [embed]},
+            )
+        except Exception as e:
+            logger.warning(f"Log channel write failed: {e}")
+
+    await db.activity_log.insert_one({
+        "type": "member_removed",
+        "discord_user_id": discord_user_id,
+        "by": actor,
+        "reason": payload.reason,
+        "kick": payload.kick,
+        "ts": now_iso,
+    })
+
+    return {"ok": True, **role_actions, "cvs_marked": len(cvs)}
+
+
+# ==================== Weekly Tasks ====================
+class TaskCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(..., min_length=1, max_length=2000)
+    deadline: Optional[str] = None  # free-form text e.g. "Duminică 23:59"
+    assignee_user_ids: List[str]  # Discord user IDs of members
+    channel_id: Optional[str] = None  # Channel to also announce in
+
+
+@api.post("/tasks")
+async def create_task(payload: TaskCreate, sess=Depends(get_session)):
+    if not payload.assignee_user_ids:
+        raise HTTPException(status_code=400, detail="Cel puțin un destinatar este necesar.")
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    task_id = str(uuid.uuid4())
+
+    # Resolve member info from CVs
+    cvs = await db.cv_submissions.find(
+        {
+            "discord_user_id": {"$in": payload.assignee_user_ids},
+            "status": "approved",
+            "deleted_at": {"$exists": False},
+        },
+        {"_id": 0},
+    ).to_list(length=None)
+    name_by_id = {c.get("discord_user_id"): c.get("nume") for c in cvs}
+    username_by_id = {c.get("discord_user_id"): c.get("discord_username") for c in cvs}
+
+    # Send DM to each assignee
+    delivery = []
+    for uid in payload.assignee_user_ids:
+        ok = False
+        err = None
+        try:
+            dm_create = await discord_bot_request(
+                "POST", "/users/@me/channels", json={"recipient_id": uid}
+            )
+            if dm_create.status_code == 200:
+                dm_channel_id = dm_create.json().get("id")
+                personalized = (
+                    f"📋 **Task săptămânal — {payload.title}**\n\n"
+                    f"Salut, **{name_by_id.get(uid, 'membru')}**! Ai primit un task nou:\n\n"
+                    f"{payload.description}\n"
+                )
+                if payload.deadline:
+                    personalized += f"\n⏰ **Termen:** {payload.deadline}\n"
+                personalized += f"\n_— Acordat de {actor}_"
+                msg = await discord_bot_request(
+                    "POST",
+                    f"/channels/{dm_channel_id}/messages",
+                    json={"content": personalized},
+                )
+                ok = msg.status_code in (200, 201)
+                if not ok:
+                    err = f"send_failed_{msg.status_code}"
+            else:
+                err = f"dm_create_{dm_create.status_code}"
+        except Exception as e:
+            err = str(e)
+        delivery.append({
+            "discord_user_id": uid,
+            "discord_username": username_by_id.get(uid),
+            "nume": name_by_id.get(uid),
+            "dm_sent": ok,
+            "error": err,
+        })
+
+    # Channel announcement
+    channel_announcement = None
+    if payload.channel_id:
+        mentions = " ".join([f"<@{uid}>" for uid in payload.assignee_user_ids])
+        names_line = ", ".join(
+            [name_by_id.get(uid) or username_by_id.get(uid) or f"<@{uid}>" for uid in payload.assignee_user_ids]
+        )
+        embed = {
+            "title": f"📋 Task săptămânal — {payload.title}",
+            "description": payload.description,
+            "color": 0x10B981,
+            "fields": [
+                {"name": "Membri", "value": names_line[:1024] or "—", "inline": False},
+            ],
+            "footer": {"text": f"Acordat de {actor}"},
+            "timestamp": now_iso,
+        }
+        if payload.deadline:
+            embed["fields"].append({"name": "Termen", "value": payload.deadline, "inline": True})
+        try:
+            r = await discord_bot_request(
+                "POST",
+                f"/channels/{payload.channel_id}/messages",
+                json={"content": mentions, "embeds": [embed]},
+            )
+            channel_announcement = {"ok": r.status_code in (200, 201), "status": r.status_code}
+        except Exception as e:
+            channel_announcement = {"ok": False, "error": str(e)}
+
+    # Persist task
+    task_doc = {
+        "id": task_id,
+        "title": payload.title,
+        "description": payload.description,
+        "deadline": payload.deadline,
+        "created_by": actor,
+        "created_at": now_iso,
+        "channel_id": payload.channel_id,
+        "channel_announcement": channel_announcement,
+        "assignees": delivery,
+    }
+    await db.weekly_tasks.insert_one(task_doc)
+    return task_doc
+
+
+@api.get("/tasks")
+async def list_tasks(limit: int = 50, sess=Depends(get_session)):
+    cursor = db.weekly_tasks.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+    return await cursor.to_list(length=limit)
+
+
+@api.delete("/tasks/{task_id}")
+async def delete_task(task_id: str, sess=Depends(get_session)):
+    r = await db.weekly_tasks.delete_one({"id": task_id})
+    if r.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {"ok": True}
+
+
+@api.post("/tasks/{task_id}/assignees/{discord_user_id}/toggle-paid")
+async def toggle_task_paid(task_id: str, discord_user_id: str, sess=Depends(get_session)):
+    """Mark a member's task as paid/unpaid. Sends DM on mark-paid."""
+    task = await db.weekly_tasks.find_one({"id": task_id}, {"_id": 0})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    assignees = task.get("assignees") or []
+    target = next((a for a in assignees if a.get("discord_user_id") == discord_user_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Assignee not found on this task")
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_paid = not bool(target.get("paid"))
+
+    # Update the specific assignee inside the array
+    await db.weekly_tasks.update_one(
+        {"id": task_id, "assignees.discord_user_id": discord_user_id},
+        {"$set": {
+            "assignees.$.paid": new_paid,
+            "assignees.$.paid_at": now_iso if new_paid else None,
+            "assignees.$.paid_by": actor if new_paid else None,
+        }},
+    )
+
+    # DM the user only when marking as paid
+    dm_sent = False
+    if new_paid:
+        try:
+            dm_create = await discord_bot_request(
+                "POST", "/users/@me/channels", json={"recipient_id": discord_user_id}
+            )
+            if dm_create.status_code == 200:
+                dm_channel_id = dm_create.json().get("id")
+                if dm_channel_id:
+                    text = (
+                        f"✅ **Ai plătit task-ul săptămânal: {task.get('title', '—')}**\n\n"
+                        f"Mulțumim! Task-ul tău a fost marcat ca plătit de **{actor}**.\n"
+                    )
+                    if task.get("description"):
+                        snippet = task["description"][:200]
+                        if len(task["description"]) > 200:
+                            snippet += "..."
+                        text += f"\n_Detalii task:_ {snippet}"
+                    msg = await discord_bot_request(
+                        "POST",
+                        f"/channels/{dm_channel_id}/messages",
+                        json={"content": text},
+                    )
+                    dm_sent = msg.status_code in (200, 201)
+        except Exception as e:
+            logger.warning(f"Paid DM failed: {e}")
+
+    # Log to log channel
+    settings = await db.settings.find_one({"_id": "main"}) or {}
+    if settings.get("log_channel_id"):
+        try:
+            embed = {
+                "title": ("💰 Task plătit" if new_paid else "↩️ Task marcat ca neplătit"),
+                "color": (0x10B981 if new_paid else 0x6366F1),
+                "fields": [
+                    {"name": "Task", "value": task.get("title", "—"), "inline": False},
+                    {"name": "Membru", "value": f"<@{discord_user_id}>", "inline": True},
+                    {"name": "Acțiune de", "value": actor, "inline": True},
+                ],
+                "timestamp": now_iso,
+            }
+            await discord_bot_request(
+                "POST",
+                f"/channels/{settings['log_channel_id']}/messages",
+                json={"embeds": [embed]},
+            )
+        except Exception as e:
+            logger.warning(f"Log channel paid task: {e}")
+
+    return {
+        "ok": True,
+        "paid": new_paid,
+        "paid_at": now_iso if new_paid else None,
+        "paid_by": actor if new_paid else None,
+        "dm_sent": dm_sent,
+    }
+
+
+# ==================== Attendance / Prezențe ====================
+class AttendanceEntry(BaseModel):
+    discord_user_id: str
+    discord_username: Optional[str] = None
+    nume: Optional[str] = None
+    status: str  # "present" | "absent"
+
+
+class AttendanceCreate(BaseModel):
+    title: Optional[str] = None
+    note: Optional[str] = None
+    channel_id: Optional[str] = None
+    entries: List[AttendanceEntry]
+
+
+@api.post("/attendance")
+async def create_attendance(payload: AttendanceCreate, sess=Depends(get_session)):
+    if not payload.entries:
+        raise HTTPException(status_code=400, detail="Lista de prezență este goală.")
+
+    valid_status = {"present", "absent"}
+    for e in payload.entries:
+        if e.status not in valid_status:
+            raise HTTPException(status_code=400, detail=f"Status invalid: {e.status}")
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    report_id = str(uuid.uuid4())
+
+    present = [e for e in payload.entries if e.status == "present"]
+    absent = [e for e in payload.entries if e.status == "absent"]
+
+    doc = {
+        "id": report_id,
+        "title": payload.title or "Raport prezență",
+        "note": payload.note,
+        "channel_id": payload.channel_id,
+        "created_by": actor,
+        "created_at": now_iso,
+        "entries": [e.model_dump() for e in payload.entries],
+        "present_count": len(present),
+        "absent_count": len(absent),
+    }
+    await db.attendance_reports.insert_one(doc)
+
+    channel_result = None
+    discord_message_id = None
+    if payload.channel_id:
+        def name_of(e):
+            return e.nume or e.discord_username or f"<@{e.discord_user_id}>"
+
+        present_lines = [f"• {name_of(e)} (<@{e.discord_user_id}>)" for e in present] or ["_— niciunul —_"]
+        absent_lines = [f"• {name_of(e)} (<@{e.discord_user_id}>)" for e in absent] or ["_— niciunul —_"]
+
+        # Trim to Discord field limit of 1024 chars
+        def trim(lines):
+            text = "\n".join(lines)
+            if len(text) > 1024:
+                text = text[:1000] + "\n_…trunchiat_"
+            return text
+
+        embed = {
+            "title": f"📋 {payload.title or 'Raport prezență'}",
+            "color": 0x10B981,
+            "fields": [
+                {"name": f"✅ Prezenți ({len(present)})", "value": trim(present_lines), "inline": False},
+                {"name": f"❌ Absenți ({len(absent)})", "value": trim(absent_lines), "inline": False},
+            ],
+            "footer": {"text": f"Întocmit de {actor}"},
+            "timestamp": now_iso,
+        }
+        if payload.note:
+            embed["description"] = payload.note[:2000]
+
+        try:
+            r = await discord_bot_request(
+                "POST",
+                f"/channels/{payload.channel_id}/messages",
+                json={"embeds": [embed]},
+            )
+            ok = r.status_code in (200, 201)
+            channel_result = {"ok": ok, "status": r.status_code}
+            if ok:
+                try:
+                    discord_message_id = str(r.json().get("id"))
+                except Exception:
+                    discord_message_id = None
+        except Exception as e:
+            channel_result = {"ok": False, "error": str(e)}
+
+    await db.attendance_reports.update_one(
+        {"id": report_id},
+        {"$set": {"channel_result": channel_result, "channel_message_id": discord_message_id}},
+    )
+
+    final = await db.attendance_reports.find_one({"id": report_id}, {"_id": 0})
+    return final
+
+
+class AttendanceUpdate(BaseModel):
+    title: Optional[str] = None
+    note: Optional[str] = None
+    entries: Optional[List[AttendanceEntry]] = None
+
+
+@api.patch("/attendance/{report_id}")
+async def update_attendance(report_id: str, payload: AttendanceUpdate, sess=Depends(get_session)):
+    report = await db.attendance_reports.find_one({"id": report_id}, {"_id": 0})
+    if not report:
+        raise HTTPException(status_code=404, detail="Raport negăsit.")
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    update_data = {"updated_at": now_iso, "updated_by": actor}
+    if payload.title is not None:
+        update_data["title"] = payload.title or "Raport prezență"
+    if payload.note is not None:
+        update_data["note"] = payload.note or None
+    if payload.entries is not None:
+        valid_status = {"present", "absent"}
+        for e in payload.entries:
+            if e.status not in valid_status:
+                raise HTTPException(status_code=400, detail=f"Status invalid: {e.status}")
+        entries_dump = [e.model_dump() for e in payload.entries]
+        update_data["entries"] = entries_dump
+        update_data["present_count"] = sum(1 for e in entries_dump if e["status"] == "present")
+        update_data["absent_count"] = sum(1 for e in entries_dump if e["status"] == "absent")
+
+    await db.attendance_reports.update_one({"id": report_id}, {"$set": update_data})
+    updated = await db.attendance_reports.find_one({"id": report_id}, {"_id": 0})
+
+    # Try to edit the Discord message if it exists, else send a new one
+    msg_id = updated.get("channel_message_id")
+    ch_id = updated.get("channel_id")
+    edit_result = None
+    if ch_id:
+        entries = updated.get("entries") or []
+        present = [e for e in entries if e.get("status") == "present"]
+        absent = [e for e in entries if e.get("status") == "absent"]
+
+        def name_of(e):
+            return e.get("nume") or e.get("discord_username") or f"<@{e.get('discord_user_id')}>"
+
+        present_lines = [f"• {name_of(e)} (<@{e.get('discord_user_id')}>)" for e in present] or ["_— niciunul —_"]
+        absent_lines = [f"• {name_of(e)} (<@{e.get('discord_user_id')}>)" for e in absent] or ["_— niciunul —_"]
+
+        def trim(lines):
+            text = "\n".join(lines)
+            if len(text) > 1024:
+                text = text[:1000] + "\n_…trunchiat_"
+            return text
+
+        embed = {
+            "title": f"📋 {updated.get('title') or 'Raport prezență'}",
+            "color": 0x10B981,
+            "fields": [
+                {"name": f"✅ Prezenți ({len(present)})", "value": trim(present_lines), "inline": False},
+                {"name": f"❌ Absenți ({len(absent)})", "value": trim(absent_lines), "inline": False},
+            ],
+            "footer": {"text": f"Editat de {actor}"},
+            "timestamp": now_iso,
+        }
+        if updated.get("note"):
+            embed["description"] = updated["note"][:2000]
+
+        try:
+            if msg_id:
+                # Edit existing message
+                r = await discord_bot_request(
+                    "PATCH",
+                    f"/channels/{ch_id}/messages/{msg_id}",
+                    json={"embeds": [embed]},
+                )
+                ok = r.status_code in (200, 201)
+                edit_result = {"ok": ok, "status": r.status_code, "mode": "edit"}
+                if not ok:
+                    logger.warning(f"Attendance edit msg failed [{r.status_code}]: {r.text}")
+                    # Fall back to sending a new message if edit fails
+                    embed["footer"] = {"text": f"Actualizare raport vechi — editat de {actor}"}
+                    r2 = await discord_bot_request(
+                        "POST",
+                        f"/channels/{ch_id}/messages",
+                        json={"embeds": [embed]},
+                    )
+                    if r2.status_code in (200, 201):
+                        try:
+                            new_msg_id = str(r2.json().get("id"))
+                            await db.attendance_reports.update_one(
+                                {"id": report_id},
+                                {"$set": {"channel_message_id": new_msg_id}},
+                            )
+                            edit_result = {"ok": True, "status": r2.status_code, "mode": "repost"}
+                        except Exception:
+                            edit_result = {"ok": True, "status": r2.status_code, "mode": "repost_no_id"}
+            else:
+                # No original message_id — send a fresh message (older report)
+                embed["footer"] = {"text": f"Actualizare raport — {actor}"}
+                r = await discord_bot_request(
+                    "POST",
+                    f"/channels/{ch_id}/messages",
+                    json={"embeds": [embed]},
+                )
+                if r.status_code in (200, 201):
+                    try:
+                        new_msg_id = str(r.json().get("id"))
+                        await db.attendance_reports.update_one(
+                            {"id": report_id},
+                            {"$set": {"channel_message_id": new_msg_id}},
+                        )
+                    except Exception:
+                        new_msg_id = None
+                    edit_result = {"ok": True, "status": r.status_code, "mode": "first_post"}
+                else:
+                    edit_result = {"ok": False, "status": r.status_code, "mode": "first_post_failed"}
+                    logger.warning(f"Attendance first-post failed [{r.status_code}]: {r.text}")
+        except Exception as e:
+            logger.error(f"Attendance edit exception: {e}")
+            edit_result = {"ok": False, "error": str(e)}
+
+    updated["edit_result"] = edit_result
+    return updated
+
+
+@api.get("/attendance")
+async def list_attendance(limit: int = 50, sess=Depends(get_session)):
+    cursor = db.attendance_reports.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+    return await cursor.to_list(length=limit)
+
+
+@api.delete("/attendance/{report_id}")
+async def delete_attendance(report_id: str, sess=Depends(get_session)):
+    r = await db.attendance_reports.delete_one({"id": report_id})
+    if r.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"ok": True}
+
+
+# ==================== Acțiuni (events with photo) ====================
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+MAX_IMAGE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+
+@api.post("/actions")
+async def create_action(
+    locatie: str = Form(...),
+    total_cules: Optional[str] = Form(None),
+    note: Optional[str] = Form(None),
+    channel_id: Optional[str] = Form(None),
+    member_ids: str = Form(""),  # comma-separated discord user IDs
+    photo: UploadFile = File(...),
+    sess=Depends(get_session),
+):
+    # Validate image
+    ext = Path(photo.filename or "").suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Format imagine invalid: {ext}. Acceptate: png, jpg, jpeg, gif, webp.")
+    data = await photo.read()
+    if len(data) > MAX_IMAGE_SIZE:
+        raise HTTPException(status_code=400, detail="Imagine prea mare (max 10 MB).")
+
+    action_id = str(uuid.uuid4())
+    filename = f"action_{action_id}{ext}"
+    file_path = UPLOADS_DIR / filename
+    file_path.write_bytes(data)
+
+    # Resolve members
+    ids = [s.strip() for s in member_ids.split(",") if s.strip()]
+    members_data = []
+    if ids:
+        cvs = await db.cv_submissions.find(
+            {
+                "discord_user_id": {"$in": ids},
+                "status": "approved",
+                "deleted_at": {"$exists": False},
+            },
+            {"_id": 0},
+        ).to_list(length=None)
+        by_id = {}
+        for c in cvs:
+            uid = c.get("discord_user_id")
+            if uid and uid not in by_id:
+                by_id[uid] = c
+        for uid in ids:
+            c = by_id.get(uid)
+            members_data.append({
+                "discord_user_id": uid,
+                "discord_username": c.get("discord_username") if c else None,
+                "nume": c.get("nume") if c else None,
+            })
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Public URL for photo (served via /api/uploads)
+    frontend_base = os.environ.get("FRONTEND_BASE_URL", "").rstrip("/")
+    if frontend_base:
+        photo_url = f"{frontend_base}/api/uploads/{filename}"
+    else:
+        photo_url = f"/api/uploads/{filename}"
+
+    doc = {
+        "id": action_id,
+        "locatie": locatie,
+        "total_cules": total_cules,
+        "note": note,
+        "channel_id": channel_id,
+        "photo_filename": filename,
+        "photo_url": photo_url,
+        "members": members_data,
+        "created_by": actor,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "channel_message_id": None,
+        "channel_result": None,
+    }
+
+    # Send to Discord channel if specified
+    channel_result = None
+    discord_message_id = None
+    if channel_id:
+        names_line = ", ".join(
+            [m.get("nume") or m.get("discord_username") or f"<@{m['discord_user_id']}>" for m in members_data]
+        ) or "_— niciun membru —_"
+        mentions = " ".join([f"<@{m['discord_user_id']}>" for m in members_data])
+        embed = {
+            "title": f"📍 Acțiune — {locatie}",
+            "color": 0x10B981,
+            "fields": [
+                {"name": "Membri prezenți", "value": names_line[:1024], "inline": False},
+            ],
+            "image": {"url": photo_url},
+            "footer": {"text": f"Întocmit de {actor}"},
+            "timestamp": now_iso,
+        }
+        if total_cules:
+            embed["fields"].append({"name": "💰 Total cules", "value": str(total_cules)[:1024], "inline": True})
+        if note:
+            embed["description"] = note[:2000]
+
+        try:
+            r = await discord_bot_request(
+                "POST",
+                f"/channels/{channel_id}/messages",
+                json={"content": mentions or None, "embeds": [embed]},
+            )
+            ok = r.status_code in (200, 201)
+            channel_result = {"ok": ok, "status": r.status_code}
+            if ok:
+                try:
+                    discord_message_id = str(r.json().get("id"))
+                except Exception:
+                    discord_message_id = None
+        except Exception as e:
+            channel_result = {"ok": False, "error": str(e)}
+
+    doc["channel_result"] = channel_result
+    doc["channel_message_id"] = discord_message_id
+    await db.actions.insert_one(doc)
+    final = await db.actions.find_one({"id": action_id}, {"_id": 0})
+    return final
+
+
+@api.get("/actions")
+async def list_actions(limit: int = 50, sess=Depends(get_session)):
+    cursor = db.actions.find({}, {"_id": 0}).sort("created_at", -1).limit(limit)
+    return await cursor.to_list(length=limit)
+
+
+class ActionUpdate(BaseModel):
+    total_cules: Optional[str] = None
+    note: Optional[str] = None
+    locatie: Optional[str] = None
+
+
+@api.patch("/actions/{action_id}")
+async def update_action(action_id: str, payload: ActionUpdate, sess=Depends(get_session)):
+    action = await db.actions.find_one({"id": action_id}, {"_id": 0})
+    if not action:
+        raise HTTPException(status_code=404, detail="Acțiune negăsită.")
+
+    update_data = {}
+    if payload.total_cules is not None:
+        update_data["total_cules"] = payload.total_cules
+    if payload.note is not None:
+        update_data["note"] = payload.note
+    if payload.locatie is not None:
+        update_data["locatie"] = payload.locatie
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Nimic de actualizat.")
+
+    update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    update_data["updated_by"] = sess.get("username") or "admin"
+
+    await db.actions.update_one({"id": action_id}, {"$set": update_data})
+    updated = await db.actions.find_one({"id": action_id}, {"_id": 0})
+
+    # Try to edit the Discord message if it exists
+    msg_id = updated.get("channel_message_id")
+    ch_id = updated.get("channel_id")
+    if msg_id and ch_id:
+        members_data = updated.get("members") or []
+        names_line = ", ".join(
+            [m.get("nume") or m.get("discord_username") or f"<@{m['discord_user_id']}>" for m in members_data]
+        ) or "_— niciun membru —_"
+        embed = {
+            "title": f"📍 Acțiune — {updated.get('locatie')}",
+            "color": 0x10B981,
+            "fields": [
+                {"name": "Membri prezenți", "value": names_line[:1024], "inline": False},
+            ],
+            "image": {"url": updated.get("photo_url")},
+            "footer": {"text": f"Editat de {update_data['updated_by']}"},
+            "timestamp": update_data["updated_at"],
+        }
+        if updated.get("total_cules"):
+            embed["fields"].append({"name": "💰 Total cules", "value": str(updated["total_cules"])[:1024], "inline": True})
+        if updated.get("note"):
+            embed["description"] = updated["note"][:2000]
+        try:
+            await discord_bot_request(
+                "PATCH",
+                f"/channels/{ch_id}/messages/{msg_id}",
+                json={"embeds": [embed]},
+            )
+        except Exception as e:
+            logger.warning(f"Could not update action message: {e}")
+
+    return updated
+
+
+@api.delete("/actions/{action_id}")
+async def delete_action(action_id: str, sess=Depends(get_session)):
+    action = await db.actions.find_one({"id": action_id}, {"_id": 0})
+    if not action:
+        raise HTTPException(status_code=404, detail="Acțiune negăsită.")
+
+    # Delete the photo from disk
+    try:
+        f = UPLOADS_DIR / (action.get("photo_filename") or "")
+        if f.exists():
+            f.unlink()
+    except Exception as e:
+        logger.warning(f"Could not delete action photo: {e}")
+
+    await db.actions.delete_one({"id": action_id})
+    return {"ok": True}
 
 
 # Mount router

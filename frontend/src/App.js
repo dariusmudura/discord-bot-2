@@ -10,6 +10,11 @@ import Leaves from "./pages/Leaves";
 import Fines from "./pages/Fines";
 import Trash from "./pages/Trash";
 import ConnectedUsers from "./pages/ConnectedUsers";
+import Members from "./pages/Members";
+import Tasks from "./pages/Tasks";
+import Attendance from "./pages/Attendance";
+import Actions from "./pages/Actions";
+import AccessApprovals from "./pages/AccessApprovals";
 
 function App() {
   return (
@@ -27,6 +32,11 @@ function App() {
               <Route path="settings" element={<Settings />} />
               <Route path="trash" element={<Trash />} />
               <Route path="users" element={<ConnectedUsers />} />
+              <Route path="members" element={<Members />} />
+              <Route path="tasks" element={<Tasks />} />
+              <Route path="attendance" element={<Attendance />} />
+              <Route path="actions" element={<Actions />} />
+              <Route path="access-approvals" element={<AccessApprovals />} />
             </Route>
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>

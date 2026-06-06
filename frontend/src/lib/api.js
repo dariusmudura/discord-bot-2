@@ -11,6 +11,8 @@ export const api = axios.create({
 export const authApi = {
   getLoginUrl: () => api.get("/auth/discord/login").then((r) => r.data),
   me: () => api.get("/auth/me").then((r) => r.data),
+  passwordLogin: (discord_user_id, password) =>
+    api.post("/auth/password-login", { discord_user_id, password }).then((r) => r.data),
   logout: () => api.post("/auth/logout").then((r) => r.data),
 };
 
@@ -49,6 +51,8 @@ export const trashApi = {
   permanentDeleteLeave: (id) => api.delete(`/trash/leaves/${id}`).then((r) => r.data),
   restoreCv: (id) => api.post(`/trash/cvs/${id}/restore`).then((r) => r.data),
   restoreLeave: (id) => api.post(`/trash/leaves/${id}/restore`).then((r) => r.data),
+  batchCvs: (action, ids) => api.post("/trash/cvs/batch", { action, ids }).then((r) => r.data),
+  batchLeaves: (action, ids) => api.post("/trash/leaves/batch", { action, ids }).then((r) => r.data),
 };
 
 export const statsApi = {
@@ -69,9 +73,54 @@ export const finesApi = {
   markPaid: (id) => api.post(`/fines/${id}/mark-paid`).then((r) => r.data),
   markUnpaid: (id) => api.post(`/fines/${id}/mark-unpaid`).then((r) => r.data),
   summary: () => api.get("/fines/summary").then((r) => r.data),
+  create: (body) => api.post("/fines", body).then((r) => r.data),
 };
 
 export const botApi = {
   status: () => api.get("/bot/status").then((r) => r.data),
   activity: (limit = 10) => api.get("/activity", { params: { limit } }).then((r) => r.data),
 };
+
+export const membersApi = {
+  list: () => api.get("/members").then((r) => r.data),
+  remove: (discordUserId, body) =>
+    api.post(`/members/${discordUserId}/remove`, body).then((r) => r.data),
+  setNickname: (discordUserId, nickname) =>
+    api.put(`/members/${discordUserId}/nickname`, { nickname }).then((r) => r.data),
+};
+
+export const tasksApi = {
+  list: (limit = 50) => api.get("/tasks", { params: { limit } }).then((r) => r.data),
+  create: (body) => api.post("/tasks", body).then((r) => r.data),
+  delete: (id) => api.delete(`/tasks/${id}`).then((r) => r.data),
+  togglePaid: (taskId, discordUserId) =>
+    api.post(`/tasks/${taskId}/assignees/${discordUserId}/toggle-paid`).then((r) => r.data),
+};
+
+export const attendanceApi = {
+  list: (limit = 50) => api.get("/attendance", { params: { limit } }).then((r) => r.data),
+  create: (body) => api.post("/attendance", body).then((r) => r.data),
+  update: (id, body) => api.patch(`/attendance/${id}`, body).then((r) => r.data),
+  delete: (id) => api.delete(`/attendance/${id}`).then((r) => r.data),
+};
+
+export const actionsApi = {
+  list: (limit = 50) => api.get("/actions", { params: { limit } }).then((r) => r.data),
+  create: (formData) =>
+    api.post("/actions", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    }).then((r) => r.data),
+  update: (id, body) => api.patch(`/actions/${id}`, body).then((r) => r.data),
+  delete: (id) => api.delete(`/actions/${id}`).then((r) => r.data),
+};
+
+export const accessApprovalsApi = {
+  listAdminCandidates: () => api.get("/auth/admins-list").then((r) => r.data),
+  list: (status) => api.get("/access-approvals", { params: status ? { status } : {} }).then((r) => r.data),
+  approve: (discordUserId, reason) =>
+    api.post(`/access-approvals/${discordUserId}/approve`, { reason }).then((r) => r.data),
+  reject: (discordUserId, reason) =>
+    api.post(`/access-approvals/${discordUserId}/reject`, { reason }).then((r) => r.data),
+  revoke: (discordUserId) => api.delete(`/access-approvals/${discordUserId}`).then((r) => r.data),
+};
+

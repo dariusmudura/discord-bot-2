@@ -16,11 +16,13 @@ import { BulkActionBar } from "../components/BulkActionBar";
 import { ViewControls, sortItems, isUrgent } from "../components/ViewControls";
 import {
   Check, X, CalendarDays, Trash2, Calendar, Clock3, MessageSquare, AlertOctagon,
+  Activity, CalendarX,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   groupByDate, initialsFromName, colorFromString, relativeTime, fullDateTime,
 } from "../lib/grouping";
+import { getLeaveStatus } from "../lib/dateParse";
 
 const Avatar = ({ name, compact }) => {
   const color = colorFromString(name);
@@ -234,18 +236,31 @@ export default function Leaves() {
                 {group.items.map((it) => {
                   const urgent = isUrgent(it);
                   const isChecked = checked.has(it.id);
+                  // Time-based status: show on approved AND pending leaves (anything not rejected)
+                  const timeStatus = it.status !== "rejected" ? getLeaveStatus(it) : null;
+                  const isActive = timeStatus === "active";
+                  const isExpired = timeStatus === "expired";
+                  const isUpcoming = timeStatus === "upcoming";
+                  let rowClass;
+                  if (isChecked) {
+                    rowClass = "border-emerald-500/50 bg-emerald-500/[0.03]";
+                  } else if (isActive) {
+                    rowClass = "border-emerald-500/70 bg-emerald-500/[0.06] shadow-[0_0_24px_-12px_rgba(16,185,129,0.6)]";
+                  } else if (isExpired) {
+                    rowClass = "border-red-500/60 bg-red-500/[0.05] shadow-[0_0_24px_-12px_rgba(239,68,68,0.55)]";
+                  } else if (isUpcoming) {
+                    rowClass = "border-blue-500/50 bg-blue-500/[0.04] shadow-[0_0_24px_-12px_rgba(59,130,246,0.45)]";
+                  } else if (urgent) {
+                    rowClass = "border-red-500/40 hover:border-red-500/60 shadow-[0_0_24px_-12px_rgba(239,68,68,0.5)]";
+                  } else {
+                    rowClass = "border-[#262626] hover:border-[#3A3A3A]";
+                  }
                   return (
                     <div
                       key={it.id}
                       data-testid={`leave-row-${it.id}`}
                       onClick={() => setSelected(it)}
-                      className={`cursor-pointer border bg-[#0A0A0A] hover:bg-[#0F0F0F] rounded-lg ${rowPadding} transition-all duration-200 flex items-center ${rowGap} ${
-                        isChecked
-                          ? "border-emerald-500/50 bg-emerald-500/[0.03]"
-                          : urgent
-                            ? "border-red-500/40 hover:border-red-500/60 shadow-[0_0_24px_-12px_rgba(239,68,68,0.5)]"
-                            : "border-[#262626] hover:border-[#3A3A3A]"
-                      }`}
+                      className={`cursor-pointer border bg-[#0A0A0A] hover:bg-[#0F0F0F] rounded-lg ${rowPadding} transition-all duration-200 flex items-center ${rowGap} ${rowClass}`}
                     >
                       <div onClick={(e) => { e.stopPropagation(); toggleOne(it.id); }} className="shrink-0">
                         <Checkbox
@@ -262,6 +277,33 @@ export default function Leaves() {
                             @{it.discord_username}
                           </span>
                           <StatusBadge status={it.status} />
+                          {isActive && (
+                            <span
+                              data-testid={`leave-active-badge-${it.id}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/40"
+                            >
+                              <Activity className="w-2.5 h-2.5" strokeWidth={2.5} />
+                              Activă
+                            </span>
+                          )}
+                          {isExpired && (
+                            <span
+                              data-testid={`leave-expired-badge-${it.id}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-red-500/15 text-red-300 border border-red-500/40"
+                            >
+                              <CalendarX className="w-2.5 h-2.5" strokeWidth={2.5} />
+                              Expirată
+                            </span>
+                          )}
+                          {isUpcoming && (
+                            <span
+                              data-testid={`leave-upcoming-badge-${it.id}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[9px] font-bold uppercase tracking-wider bg-blue-500/15 text-blue-300 border border-blue-500/40"
+                            >
+                              <Calendar className="w-2.5 h-2.5" strokeWidth={2.5} />
+                              Viitoare
+                            </span>
+                          )}
                           {urgent && (
                             <span
                               data-testid={`urgent-badge-${it.id}`}

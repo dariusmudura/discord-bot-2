@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo } from "react";
-import { finesApi } from "../lib/api";
+import { finesApi, membersApi, discordApi } from "../lib/api";
 import {
   Table,
   TableBody,
@@ -21,18 +21,33 @@ import {
   TabsTrigger,
 } from "../components/ui/tabs";
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
 import {
   AlertTriangle,
   Eye,
   MailCheck,
   MailX,
-  Terminal,
   Check,
   Undo2,
   Copy,
   TrendingUp,
+  Plus,
+  Search,
+  Hash,
+  Send,
+  X as XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { initialsFromName, colorFromString } from "../lib/grouping";
+import { buildNicknameMap, memberDisplay, memberRealNameIfNickname } from "../lib/memberDisplay";
 
 const formatDate = (iso) => {
   if (!iso) return "—";
@@ -68,6 +83,18 @@ export default function Fines() {
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(null);
   const [acting, setActing] = useState(false);
+  // Create-fine modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [members, setMembers] = useState([]);
+  const [channels, setChannels] = useState([]);
+  const [memberSearch, setMemberSearch] = useState("");
+  const [pickedMember, setPickedMember] = useState(null);
+  const [motiv, setMotiv] = useState("");
+  const [suma, setSuma] = useState("");
+  const [rank, setRank] = useState("");
+  const [termen, setTermen] = useState("");
+  const [channelId, setChannelId] = useState("");
+  const [creating, setCreating] = useState(false);
 
   const filter = useMemo(() => {
     if (tab === "unpaid") return false;
@@ -90,6 +117,8 @@ export default function Fines() {
 
   useEffect(() => {
     load();
+    // Load members once for nickname mapping (also reused by create-fine dialog)
+    membersApi.list().then((d) => setMembers(d || [])).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
@@ -126,6 +155,72 @@ export default function Fines() {
     toast.success(`ID copiat: ${id.slice(0, 8)}...`);
   };
 
+  const openCreate = async () => {
+    setPickedMember(null);
+    setMotiv("");
+    setSuma("");
+    setRank("");
+    setTermen("");
+    setChannelId("");
+    setMemberSearch("");
+    setCreateOpen(true);
+    if (members.length === 0 || channels.length === 0) {
+      try {
+        const results = await Promise.allSettled([membersApi.list(), discordApi.channels()]);
+        if (results[0].status === "fulfilled") setMembers(results[0].value || []);
+        if (results[1].status === "fulfilled") setChannels(results[1].value || []);
+      } catch {
+        toast.error("Nu am putut încărca membri/canale");
+      }
+    }
+  };
+
+  const filteredMembers = useMemo(() => {
+    if (!memberSearch.trim()) return members;
+    const q = memberSearch.toLowerCase();
+    return members.filter(
+      (m) =>
+        (m.nume || "").toLowerCase().includes(q) ||
+        (m.nickname || "").toLowerCase().includes(q) ||
+        (m.discord_username || "").toLowerCase().includes(q),
+    );
+  }, [members, memberSearch]);
+
+  const nicknameMap = useMemo(() => buildNicknameMap(members), [members]);
+
+  const submitCreate = async () => {
+    if (!pickedMember) {
+      toast.error("Alege un membru.");
+      return;
+    }
+    if (!motiv.trim()) {
+      toast.error("Motivul este obligatoriu.");
+      return;
+    }
+    if (!suma.trim()) {
+      toast.error("Suma este obligatorie.");
+      return;
+    }
+    setCreating(true);
+    try {
+      await finesApi.create({
+        target_user_id: pickedMember.discord_user_id,
+        motiv: motiv.trim(),
+        suma: suma.trim(),
+        rank: rank.trim() || null,
+        termen: termen.trim() || null,
+        channel_id: channelId || null,
+      });
+      toast.success(`Amendă acordată lui ${pickedMember.nume}.`);
+      setCreateOpen(false);
+      load();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Eroare la acordare amendă");
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const topDebtors = summary.filter((s) => s.unpaid_count > 0).slice(0, 5);
 
   return (
@@ -134,30 +229,33 @@ export default function Fines() {
         <div className="text-[10px] uppercase tracking-[0.22em] text-neutral-500 mono mb-2">
           Sancțiuni
         </div>
-        <h1 className="text-4xl font-bold tracking-tight">Amenzi</h1>
-        <p className="text-sm text-neutral-500 mt-2">
-          Gestionează amenzile acordate prin botul Discord.
-        </p>
+        <div className="flex items-end justify-between gap-4 flex-wrap">
+          <div>
+            <h1 className="text-4xl font-bold tracking-tight">Amenzi</h1>
+            <p className="text-sm text-neutral-500 mt-2">
+              Acordă, gestionează și urmărește amenzile membrilor.
+            </p>
+          </div>
+          <Button
+            data-testid="open-create-fine"
+            onClick={openCreate}
+            className="bg-amber-600 hover:bg-amber-500 text-white"
+          >
+            <Plus className="w-4 h-4 mr-2" strokeWidth={2} />
+            Acordă amendă
+          </Button>
+        </div>
       </div>
 
-      <div className="mb-6 p-4 rounded-lg border border-amber-500/20 bg-amber-500/5 flex items-start gap-3">
-        <Terminal className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" strokeWidth={1.75} />
-        <div className="text-sm text-amber-100/90 leading-relaxed space-y-1">
-          <div>
-            <span className="font-medium">Acordare amendă:</span>{" "}
-            <code className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 mono text-xs">
-              /amenda @user
-            </code>{" "}
-            în Discord.
-          </div>
-          <div>
-            <span className="font-medium">Anulare amendă greșită:</span>{" "}
-            <code className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 mono text-xs">
-              /sterge-amenda &lt;ID&gt;
-            </code>{" "}
-            în Discord (copiază ID-ul din tabelul de mai jos cu pictograma{" "}
-            <Copy className="w-3 h-3 inline-block" />).
-          </div>
+      <div className="mb-6 p-3 rounded-lg border border-[#262626] bg-[#0A0A0A] flex items-start gap-3 text-xs text-neutral-400">
+        <Copy className="w-3.5 h-3.5 text-neutral-500 mt-0.5 shrink-0" strokeWidth={1.75} />
+        <div>
+          <span className="text-neutral-300">Anulare amendă greșită:</span>{" "}
+          folosește{" "}
+          <code className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 mono">
+            /sterge-amenda &lt;ID&gt;
+          </code>{" "}
+          pe Discord. Copiază ID-ul din rândul respectiv.
         </div>
       </div>
 
@@ -177,7 +275,7 @@ export default function Fines() {
               >
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-neutral-500 mono w-5">#{i + 1}</span>
-                  <span className="text-sm font-medium">{d.target_username}</span>
+                  <span className="text-sm font-medium">{memberDisplay({ discord_user_id: d.target_user_id, nume: d.target_username }, nicknameMap)}</span>
                   <span className="text-[10px] text-neutral-500 mono">
                     {d.unpaid_count} {d.unpaid_count === 1 ? "amendă" : "amenzi"}
                   </span>
@@ -228,7 +326,7 @@ export default function Fines() {
                   data-testid={`fine-row-${f.id}`}
                   className="border-[#262626] hover:bg-white/[0.025]"
                 >
-                  <TableCell className="font-medium">{f.nume_sanctionat}</TableCell>
+                  <TableCell className="font-medium">{memberDisplay({ discord_user_id: f.target_user_id, nume: f.nume_sanctionat }, nicknameMap)}</TableCell>
                   <TableCell className="text-neutral-400">{f.rank}</TableCell>
                   <TableCell className="mono text-sm">{f.suma}</TableCell>
                   <TableCell><PaidBadge paid={f.paid} /></TableCell>
@@ -306,7 +404,7 @@ export default function Fines() {
               {selected && <PaidBadge paid={selected.paid} />}
             </DialogTitle>
             <DialogDescription className="text-neutral-500">
-              Sancționat: {selected?.nume_sanctionat}
+              Sancționat: {memberDisplay({ discord_user_id: selected?.target_user_id, nume: selected?.nume_sanctionat }, nicknameMap)}
             </DialogDescription>
           </DialogHeader>
 
@@ -374,6 +472,200 @@ export default function Fines() {
               </div>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Create fine dialog */}
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent
+          data-testid="create-fine-dialog"
+          className="bg-[#050505] border-[#262626] max-w-2xl max-h-[90vh] overflow-y-auto"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-xl tracking-tight flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-amber-400" strokeWidth={1.75} />
+              Acordă amendă
+            </DialogTitle>
+            <DialogDescription className="text-neutral-500">
+              Selectează membrul, completează detaliile, alege canalul și trimite.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 mt-2">
+            {/* Member picker */}
+            {!pickedMember ? (
+              <div>
+                <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                  Membru sancționat *
+                </label>
+                <div className="relative mb-2">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-500" />
+                  <Input
+                    data-testid="create-fine-member-search"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="Caută membru după nume..."
+                    className="pl-9 h-9 bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+                  />
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-1 border border-[#262626] rounded-md bg-[#0A0A0A] p-2">
+                  {filteredMembers.length === 0 ? (
+                    <div className="text-center py-6 text-sm text-neutral-500">
+                      {members.length === 0 ? "Niciun membru aprobat." : "Niciun rezultat."}
+                    </div>
+                  ) : (
+                    filteredMembers.map((m) => {
+                      const dispName = m.nickname || m.nume || "?";
+                      const c = colorFromString(dispName);
+                      return (
+                        <button
+                          key={m.id}
+                          onClick={() => setPickedMember(m)}
+                          data-testid={`create-fine-pick-${m.discord_user_id}`}
+                          className="w-full flex items-center gap-3 px-2 py-1.5 rounded-md text-left hover:bg-amber-500/5 transition-colors"
+                        >
+                          <div
+                            className={`w-7 h-7 rounded-full border ${c.border} ${c.bg} ${c.text} flex items-center justify-center text-[10px] font-semibold shrink-0`}
+                          >
+                            {initialsFromName(dispName)}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="text-sm font-medium truncate">{dispName}</div>
+                            <div className="text-[10px] text-neutral-500 truncate mono">
+                              {m.nickname && m.nume ? `${m.nume} • ` : ""}@{m.discord_username}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-3 p-3 rounded-md border border-amber-500/40 bg-amber-500/5">
+                <div
+                  className={`w-9 h-9 rounded-full border ${colorFromString(pickedMember.nickname || pickedMember.nume).border} ${colorFromString(pickedMember.nickname || pickedMember.nume).bg} ${colorFromString(pickedMember.nickname || pickedMember.nume).text} flex items-center justify-center text-xs font-semibold shrink-0`}
+                >
+                  {initialsFromName(pickedMember.nickname || pickedMember.nume)}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold truncate">{pickedMember.nickname || pickedMember.nume}</div>
+                  <div className="text-[10px] text-neutral-500 truncate mono">
+                    {pickedMember.nickname ? `${pickedMember.nume} • ` : ""}@{pickedMember.discord_username}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setPickedMember(null)}
+                  data-testid="create-fine-change-member"
+                  className="text-xs text-neutral-400 hover:text-white px-2 py-1 mono uppercase tracking-wider"
+                >
+                  schimbă
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                Motivul amenzii *
+              </label>
+              <Textarea
+                data-testid="create-fine-motiv"
+                value={motiv}
+                onChange={(e) => setMotiv(e.target.value)}
+                placeholder="Scrie motivul amenzii..."
+                rows={3}
+                maxLength={500}
+                className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30 resize-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                  Suma *
+                </label>
+                <Input
+                  data-testid="create-fine-suma"
+                  value={suma}
+                  onChange={(e) => setSuma(e.target.value)}
+                  placeholder="Ex: 5000 RON, 500k"
+                  maxLength={50}
+                  className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                  Termen (opțional)
+                </label>
+                <Input
+                  data-testid="create-fine-termen"
+                  value={termen}
+                  onChange={(e) => setTermen(e.target.value)}
+                  placeholder="Ex: până duminică, 7 zile"
+                  maxLength={120}
+                  className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                  Rank (opțional)
+                </label>
+                <Input
+                  data-testid="create-fine-rank"
+                  value={rank}
+                  onChange={(e) => setRank(e.target.value)}
+                  placeholder="Ex: Civilian / Polițist"
+                  maxLength={100}
+                  className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                  Canal anunț amendă *
+                </label>
+                <Select value={channelId || "__none"} onValueChange={(v) => setChannelId(v === "__none" ? "" : v)}>
+                  <SelectTrigger
+                    data-testid="create-fine-channel"
+                    className="bg-[#0A0A0A] border-[#262626] focus:ring-amber-500/30"
+                  >
+                    <SelectValue placeholder="— alege canal —" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-[#0A0A0A] border-[#262626]">
+                    <SelectItem value="__none">— niciun canal —</SelectItem>
+                    {channels.map((c) => (
+                      <SelectItem key={c.id} value={c.id}>
+                        <span className="inline-flex items-center gap-1">
+                          <Hash className="w-3 h-3" /> {c.name}
+                        </span>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#262626]">
+              <Button
+                variant="outline"
+                onClick={() => setCreateOpen(false)}
+                className="bg-transparent border-[#262626] hover:bg-white/[0.04]"
+              >
+                <XIcon className="w-4 h-4 mr-2" /> Anulează
+              </Button>
+              <Button
+                data-testid="create-fine-submit"
+                onClick={submitCreate}
+                disabled={creating || !pickedMember}
+                className="bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+              >
+                <Send className="w-4 h-4 mr-2" />
+                {creating ? "Se trimite..." : "Acordă amenda"}
+              </Button>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

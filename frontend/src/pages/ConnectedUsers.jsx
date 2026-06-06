@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { usersApi } from "../lib/api";
 import {
-  Users,
   CheckCircle2,
   XCircle,
   CreditCard,
+  Gavel,
 } from "lucide-react";
 import { useToast } from "../hooks/use-toast";
 
@@ -129,8 +129,20 @@ export default function ConnectedUsers() {
 
                 {/* Fines */}
                 <div className="bg-white/5 rounded-md p-3 border border-[#262626]">
-                  <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-2">
-                    Amenzi acordate
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono">
+                      Amenzi acordate
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Gavel className="w-3 h-3 text-amber-400" strokeWidth={2} />
+                      <span
+                        data-testid={`fines-issued-total-${user.discord_user_id}`}
+                        className="text-sm font-semibold text-amber-300"
+                      >
+                        {user.fines_issued_total ?? (user.fines_paid + user.fines_unpaid)}
+                      </span>
+                      <span className="text-[10px] text-neutral-500 mono">total</span>
+                    </div>
                   </div>
                   <div className="flex items-center gap-4">
                     <div className="flex items-center gap-2">
@@ -141,7 +153,7 @@ export default function ConnectedUsers() {
                     <div className="flex items-center gap-2">
                       <CreditCard className="w-4 h-4 text-amber-400" strokeWidth={1.75} />
                       <span className="text-sm font-medium">{user.fines_unpaid}</span>
-                      <span className="text-xs text-neutral-500">nepl.</span>
+                      <span className="text-xs text-neutral-500">neplătite</span>
                     </div>
                   </div>
                 </div>
