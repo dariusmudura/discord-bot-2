@@ -85,12 +85,16 @@ export default function Tasks() {
   const [editDescription, setEditDescription] = useState("");
   const [editDeadline, setEditDeadline] = useState("");
   const [editSaving, setEditSaving] = useState(false);
+  const [editAddIds, setEditAddIds] = useState(new Set());
+  const [editSearch, setEditSearch] = useState("");
 
   const openEdit = (t) => {
     setEditing(t);
     setEditTitle(t.title || "");
     setEditDescription(t.description || "");
     setEditDeadline(t.deadline || "");
+    setEditAddIds(new Set());
+    setEditSearch("");
   };
 
   const closeEdit = () => {
@@ -98,6 +102,17 @@ export default function Tasks() {
     setEditTitle("");
     setEditDescription("");
     setEditDeadline("");
+    setEditAddIds(new Set());
+    setEditSearch("");
+  };
+
+  const toggleEditAdd = (uid) => {
+    setEditAddIds((prev) => {
+      const n = new Set(prev);
+      if (n.has(uid)) n.delete(uid);
+      else n.add(uid);
+      return n;
+    });
   };
 
   const saveEdit = async () => {
@@ -112,6 +127,7 @@ export default function Tasks() {
         title: editTitle.trim(),
         description: editDescription.trim(),
         deadline: editDeadline.trim(),
+        add_assignee_user_ids: Array.from(editAddIds),
       });
       // Update in state
       setHistory((prev) => prev.map((t) => (t.id === editing.id ? res.task : t)));
@@ -122,6 +138,8 @@ export default function Tasks() {
       if (e.dm_edited) parts.push(`${e.dm_edited} DM editate`);
       if (e.dm_failed) parts.push(`${e.dm_failed} DM eșuate`);
       if (e.dm_skipped) parts.push(`${e.dm_skipped} fără ID stocat`);
+      if (e.dm_new_sent) parts.push(`${e.dm_new_sent} DM noi`);
+      if (e.dm_new_failed) parts.push(`${e.dm_new_failed} DM noi eșuate`);
       toast.success("Task actualizat" + (parts.length ? ` (${parts.join(", ")}).` : "."));
       closeEdit();
     } catch (err) {
@@ -694,6 +712,85 @@ export default function Tasks() {
                 className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
               />
             </div>
+            {editing && (() => {
+              const existingIds = new Set((editing.assignees || []).map((a) => a.discord_user_id));
+              const addable = assignableMembers.filter((m) => !existingIds.has(m.discord_user_id));
+              const q = editSearch.toLowerCase();
+              const visible = q
+                ? addable.filter(
+                    (m) =>
+                      (m.nume || "").toLowerCase().includes(q) ||
+                      (m.nickname || "").toLowerCase().includes(q) ||
+                      (m.discord_username || "").toLowerCase().includes(q),
+                  )
+                : addable;
+              return (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono">
+                      Adaugă membri ({editAddIds.size} selectați)
+                    </label>
+                    <div className="text-[10px] text-neutral-600 mono">
+                      {addable.length} disponibili
+                    </div>
+                  </div>
+                  {addable.length === 0 ? (
+                    <div className="text-xs text-neutral-500 px-3 py-2 bg-[#0A0A0A] border border-[#262626] rounded-md">
+                      Toți membrii eligibili sunt deja în task.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="relative mb-1.5">
+                        <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-600" />
+                        <Input
+                          data-testid="task-edit-add-search"
+                          value={editSearch}
+                          onChange={(e) => setEditSearch(e.target.value)}
+                          placeholder="Caută…"
+                          className="bg-[#0A0A0A] border-[#262626] pl-7 h-8 text-xs focus-visible:ring-amber-500/30"
+                        />
+                      </div>
+                      <div className="max-h-40 overflow-y-auto bg-[#0A0A0A] border border-[#262626] rounded-md p-1 space-y-0.5">
+                        {visible.length === 0 ? (
+                          <div className="text-center py-2 text-xs text-neutral-500">Niciun rezultat.</div>
+                        ) : (
+                          visible.map((m) => {
+                            const checked = editAddIds.has(m.discord_user_id);
+                            return (
+                              <button
+                                key={m.discord_user_id}
+                                onClick={() => toggleEditAdd(m.discord_user_id)}
+                                data-testid={`task-edit-add-${m.discord_user_id}`}
+                                className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-xs transition-colors ${
+                                  checked
+                                    ? "bg-amber-500/10 text-amber-300"
+                                    : "hover:bg-[#1A1A1A] text-neutral-300"
+                                }`}
+                              >
+                                {checked ? (
+                                  <CheckSquare className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                                ) : (
+                                  <Square className="w-3.5 h-3.5 shrink-0 text-neutral-600" strokeWidth={1.5} />
+                                )}
+                                <span className="truncate flex-1">
+                                  {m.nickname || m.nume}
+                                  {m.nickname && (
+                                    <span className="text-neutral-600 mono ml-1">({m.nume})</span>
+                                  )}
+                                </span>
+                                <span className="text-[10px] text-neutral-600 mono truncate">
+                                  @{m.discord_username}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
           </div>
           <DialogFooter className="mt-4">
             <Button

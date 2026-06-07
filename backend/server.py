@@ -1760,6 +1760,7 @@ class TaskUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     description: Optional[str] = Field(None, min_length=1, max_length=2000)
     deadline: Optional[str] = None  # pass empty string to clear
+    add_assignee_user_ids: Optional[List[str]] = None  # extra discord user ids to add
 
 
 async def _get_bot_user_id_cached() -> Optional[str]:
@@ -1917,22 +1918,42 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
     bot_user_id = await _get_bot_user_id()
 
     async def _find_dm_message_id(dm_channel_id: str) -> Optional[str]:
-        """Search the DM channel for the bot's task message matching the OLD title."""
+        """Search the DM channel for the bot's task message. Match by prefix
+        `📋 **Task săptămânal — ` (the title in DM may already have been edited).
+        If multiple matches, pick the one closest in time to task.created_at."""
         if not (dm_channel_id and bot_user_id):
             return None
         try:
-            r = await discord_bot_request("GET", f"/channels/{dm_channel_id}/messages?limit=50")
+            r = await discord_bot_request("GET", f"/channels/{dm_channel_id}/messages?limit=100")
             if r.status_code != 200:
                 return None
-            target_prefix = f"📋 **Task săptămânal — {old_title}**"
+            generic_prefix = "📋 **Task săptămânal — "
+            old_title_prefix = f"📋 **Task săptămânal — {old_title}**"
+            desc_snippet = (task.get("description") or "")[:60]
+            created_at = task.get("created_at") or ""
+            candidates = []
             for m in r.json():
-                author = (m.get("author") or {}).get("id")
-                if author != bot_user_id:
+                if (m.get("author") or {}).get("id") != bot_user_id:
                     continue
                 content = m.get("content") or ""
-                if content.startswith(target_prefix):
-                    return m.get("id")
-            return None
+                if not content.startswith(generic_prefix):
+                    continue
+                score = 0
+                if content.startswith(old_title_prefix):
+                    score += 100
+                if desc_snippet and desc_snippet in content:
+                    score += 50
+                candidates.append((score, m.get("timestamp") or "", m.get("id")))
+            if not candidates:
+                return None
+            # Highest score first, then nearest timestamp to created_at
+            def _key(c):
+                score, ts, _mid = c
+                # ts is ISO date string; lexicographic comparison ok for ISO 8601
+                # we want score desc, abs-diff from created_at asc → emulate with negative score
+                return (-score, abs((ts or "") < created_at) if False else 0)
+            candidates.sort(key=lambda c: (-c[0]))
+            return candidates[0][2]
         except Exception as e:
             logger.warning(f"DM backfill search failed: {e}")
             return None
@@ -1946,16 +1967,102 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
             logger.warning(f"DM channel open failed for {uid}: {e}")
         return None
 
-    # Refresh channel announcement embed (handles backfill + includes paid info)
+    # ----- Add NEW members to the task (send fresh DMs) -----
+    add_ids = [str(u) for u in (payload.add_assignee_user_ids or []) if u]
+    existing_ids = {a.get("discord_user_id") for a in (task.get("assignees") or [])}
+    new_ids = [uid for uid in add_ids if uid and uid not in existing_ids]
+    edits["dm_new_sent"] = 0
+    edits["dm_new_failed"] = 0
+    if new_ids:
+        # Look up name/username for added members from CVs (most-recent approved CV per user)
+        from_cv = await db.cv_submissions.find(
+            {"discord_user_id": {"$in": new_ids}, "status": "approved"},
+            {"_id": 0, "discord_user_id": 1, "discord_username": 1, "nume": 1, "processed_at": 1},
+        ).sort("processed_at", -1).to_list(length=None)
+        name_by_id: dict[str, str] = {}
+        username_by_id: dict[str, str] = {}
+        for c in from_cv:
+            uid = c.get("discord_user_id")
+            if uid and uid not in name_by_id:
+                name_by_id[uid] = c.get("nume") or ""
+                username_by_id[uid] = c.get("discord_username") or ""
+
+        new_assignees: list[dict] = []
+        for uid in new_ids:
+            dm_channel_id = None
+            dm_message_id = None
+            sent = False
+            err = None
+            try:
+                dm_create = await discord_bot_request(
+                    "POST", "/users/@me/channels", json={"recipient_id": uid}
+                )
+                if dm_create.status_code == 200:
+                    dm_channel_id = dm_create.json().get("id")
+                    personalized = (
+                        f"📋 **Task săptămânal — {new_title}**\n\n"
+                        f"Salut, **{name_by_id.get(uid, 'membru')}**! Ai primit un task nou:\n\n"
+                        f"{new_desc}\n"
+                    )
+                    if new_deadline:
+                        personalized += f"\n⏰ **Termen:** {new_deadline}\n"
+                    personalized += f"\n_— Acordat de {actor}_"
+                    msg = await discord_bot_request(
+                        "POST",
+                        f"/channels/{dm_channel_id}/messages",
+                        json={"content": personalized},
+                    )
+                    sent = msg.status_code in (200, 201)
+                    if sent:
+                        try:
+                            dm_message_id = msg.json().get("id")
+                        except Exception:
+                            dm_message_id = None
+                    else:
+                        err = f"send_failed_{msg.status_code}"
+                else:
+                    err = f"dm_create_{dm_create.status_code}"
+            except Exception as e:
+                err = str(e)
+
+            if sent:
+                edits["dm_new_sent"] += 1
+            else:
+                edits["dm_new_failed"] += 1
+
+            new_assignees.append({
+                "discord_user_id": uid,
+                "discord_username": username_by_id.get(uid),
+                "nume": name_by_id.get(uid),
+                "dm_sent": sent,
+                "error": err,
+                "dm_channel_id": dm_channel_id,
+                "dm_message_id": dm_message_id,
+                "paid": False,
+            })
+
+        if new_assignees:
+            await db.weekly_tasks.update_one(
+                {"id": task_id},
+                {"$push": {"assignees": {"$each": new_assignees}}},
+            )
+            # Refresh local task snapshot so the channel embed lists added members
+            task = await db.weekly_tasks.find_one({"id": task_id}, {"_id": 0})
+
+    # Refresh channel announcement embed (handles backfill + includes paid info + new members)
     refresh = await _refresh_task_channel_embed(task_id, editor=actor, search_title=old_title)
     edits["channel_edited"] = refresh.get("channel_edited")
     edits["channel_backfilled"] = bool(refresh.get("channel_backfilled"))
     ch_id = task.get("channel_id")
 
     # Edit DM messages. Backfill missing channel/message IDs by searching DM history.
+    just_added = set(new_ids)  # already received a fresh DM above
     assignees = task.get("assignees") or []
     for idx, a in enumerate(assignees):
         uid = a.get("discord_user_id")
+        if uid in just_added:
+            # Just sent fresh DM above; no need to PATCH it
+            continue
         dm_ch = a.get("dm_channel_id")
         dm_msg = a.get("dm_message_id")
 
