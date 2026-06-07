@@ -558,6 +558,11 @@ async def ping():
     return {"status": "ok"}
 
 
+@api.get("/health")
+async def health_check():
+    return {"service": "discord-bot-dashboard", "status": "ok"}
+
+
 @api.post("/discord/setup-cv-button")
 async def setup_cv_button(sess=Depends(get_session)):
     s = await db.settings.find_one({"_id": "main"}) or {}

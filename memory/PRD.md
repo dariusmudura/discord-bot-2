@@ -31,5 +31,15 @@ https://233693f2-592a-412d-9653-922d229ae9b7.preview.emergentagent.com
 - Adăugat redirect URI `https://233693f2-592a-412d-9653-922d229ae9b7.preview.emergentagent.com/api/auth/discord/callback` în Discord Developer Portal
 - Regenerat token Discord (expus în problem statement)
 
+## Implementat (2026-02)
+- Fix Webpack compilation error (`html-webpack-plugin`) în frontend
+- Buton "Restul absenți" în UI Attendance pentru marcare în masă ca absent
+- Tag `*(învoit)*` în embed-ul Discord pentru membri cu învoiri active (helper `leave_status.py`)
+- Fix Discord OAuth: URL generation + redirect curat la `/login?error=...` la failure
+- Sesiuni persistente 365 zile cu sliding window renewal (Password + Discord auth)
+- Task keep-alive 5 minute în bot.py care face ping la backend pentru a evita rest pe platformă
+- Endpoint `GET /api/health` pentru monitor UptimeRobot — returnează `{"service":"discord-bot-dashboard","status":"ok"}`
+
 ## Next / Backlog
+- Migrare date suplimentare dacă apar (decis cu user)
 - Modificări specifice (user încă decide)
