@@ -1355,7 +1355,7 @@ async def activity(limit: int = 10, sess=Depends(get_session)):
 # ==================== Members ====================
 @api.get("/members")
 async def list_members(sess=Depends(get_session)):
-    """Return unique approved CV holders (deduplicated by Discord user ID) sorted by name."""
+    """Return unique approved CV holders (deduplicated by Discord user ID) sorted by rank."""
     cursor = db.cv_submissions.find(
         {"status": "approved", "deleted_at": {"$exists": False}},
         {"_id": 0},
@@ -1378,23 +1378,91 @@ async def list_members(sess=Depends(get_session)):
     ).to_list(length=None)
     nick_by_id = {n.get("discord_user_id"): n.get("nickname") for n in nick_docs}
 
-    members = [
-        {
+    # ----- Rank resolution from Discord -----
+    # Priority: jefe (highest) > subjefe > og > cabron > vato > cholo > chico
+    RANK_PRIORITY = {
+        "jefe": 7,
+        "subjefe": 6,
+        "og": 5,
+        "cabron": 4,
+        "vato": 3,
+        "cholo": 2,
+        "chico": 1,
+    }
+
+    def _normalize_rank_name(s: str) -> str:
+        # lowercase, strip spaces/dashes/diacritics-ish
+        s = (s or "").lower().strip()
+        s = s.replace("-", "").replace("_", "").replace(" ", "")
+        s = s.replace("ó", "o").replace("á", "a").replace("é", "e")
+        return s
+
+    rank_by_role_id: dict[str, dict] = {}
+    member_roles_by_uid: dict[str, list[str]] = {}
+
+    try:
+        # Fetch guild roles (color + name + position)
+        roles_resp = await discord_bot_request("GET", f"/guilds/{DISCORD_GUILD_ID}/roles")
+        if roles_resp.status_code == 200:
+            for r in roles_resp.json():
+                key = _normalize_rank_name(r.get("name", ""))
+                if key in RANK_PRIORITY:
+                    color_int = r.get("color", 0) or 0
+                    color_hex = f"#{color_int:06x}" if color_int else None
+                    rank_by_role_id[r["id"]] = {
+                        "name": r.get("name"),
+                        "key": key,
+                        "priority": RANK_PRIORITY[key],
+                        "color": color_hex,
+                    }
+
+        # Fetch up to 1000 guild members in one call (paginated otherwise)
+        members_resp = await discord_bot_request(
+            "GET", f"/guilds/{DISCORD_GUILD_ID}/members?limit=1000"
+        )
+        if members_resp.status_code == 200:
+            for gm in members_resp.json():
+                u = gm.get("user") or {}
+                uid = u.get("id")
+                if uid:
+                    member_roles_by_uid[uid] = gm.get("roles", []) or []
+    except Exception as e:
+        logger.warning(f"Could not fetch Discord ranks for members: {e}")
+
+    def _resolve_rank(uid: str):
+        role_ids = member_roles_by_uid.get(uid, [])
+        best = None
+        for rid in role_ids:
+            info = rank_by_role_id.get(rid)
+            if info and (best is None or info["priority"] > best["priority"]):
+                best = info
+        return best
+
+    members = []
+    for c in by_user.values():
+        uid = c.get("discord_user_id")
+        rank = _resolve_rank(uid)
+        members.append({
             "id": c.get("id"),
-            "discord_user_id": c.get("discord_user_id"),
+            "discord_user_id": uid,
             "discord_username": c.get("discord_username"),
             "nume": c.get("nume"),
-            "nickname": nick_by_id.get(c.get("discord_user_id")),
+            "nickname": nick_by_id.get(uid),
             "luni_in_oras": c.get("luni_in_oras"),
             "telefon": c.get("telefon"),
             "buletin_url": c.get("buletin_url"),
             "approved_at": c.get("processed_at") or c.get("submitted_at"),
             "processed_by": c.get("processed_by"),
-        }
-        for c in by_user.values()
-    ]
-    # Sort by display name (nickname || nume), case-insensitive
-    members.sort(key=lambda m: ((m.get("nickname") or m.get("nume") or "")).strip().lower())
+            "rank_name": rank["name"] if rank else None,
+            "rank_color": rank["color"] if rank else None,
+            "rank_priority": rank["priority"] if rank else 0,
+        })
+
+    # Sort: rank desc (jefe first, no-rank last), then by display name asc
+    members.sort(key=lambda m: (
+        -(m.get("rank_priority") or 0),
+        ((m.get("nickname") or m.get("nume") or "")).strip().lower(),
+    ))
     return members
 
 

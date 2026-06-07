@@ -49,6 +49,28 @@ const Avatar = ({ name, size = "md" }) => {
   );
 };
 
+const RankBadge = ({ name, color }) => {
+  // color is "#rrggbb" or null/falsy. Fallback to neutral when missing/black.
+  const safeColor = color && color !== "#000000" ? color : "#9ca3af";
+  return (
+    <span
+      data-testid={`member-rank-${(name || "").toLowerCase()}`}
+      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider border"
+      style={{
+        color: safeColor,
+        borderColor: `${safeColor}66`,
+        backgroundColor: `${safeColor}1A`,
+      }}
+    >
+      <span
+        className="w-1.5 h-1.5 rounded-full"
+        style={{ backgroundColor: safeColor }}
+      />
+      {name}
+    </span>
+  );
+};
+
 export default function Members() {
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -174,7 +196,7 @@ export default function Members() {
         </div>
         <h1 className="text-4xl font-bold tracking-tight">Membrii</h1>
         <p className="text-sm text-neutral-500 mt-2">
-          Toți membrii cu CV aprobat, sortați alfabetic. Apasă pe un membru pentru detalii sau pentru a-l scoate.
+          Toți membrii cu CV aprobat, sortați după grad (Jefe → Chico). Apasă pe un membru pentru detalii sau pentru a-l scoate.
         </p>
       </div>
 
@@ -232,6 +254,11 @@ export default function Members() {
                   <div className="text-xs text-neutral-500 truncate mono">
                     @{m.discord_username}
                   </div>
+                  {m.rank_name && (
+                    <div className="mt-1.5">
+                      <RankBadge name={m.rank_name} color={m.rank_color} />
+                    </div>
+                  )}
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] text-neutral-500 mono">
                     {m.luni_in_oras && (
                       <span className="inline-flex items-center gap-1">
@@ -278,6 +305,11 @@ export default function Members() {
                     <div className="text-xs text-neutral-500 mono">Nume real: {selected.nume}</div>
                   )}
                   <div className="text-xs text-neutral-500 mono">@{selected.discord_username}</div>
+                  {selected.rank_name && (
+                    <div className="mt-1.5">
+                      <RankBadge name={selected.rank_name} color={selected.rank_color} />
+                    </div>
+                  )}
                 </div>
               </div>
 
