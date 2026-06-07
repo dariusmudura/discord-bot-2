@@ -92,6 +92,7 @@ export const membersApi = {
 export const tasksApi = {
   list: (limit = 50) => api.get("/tasks", { params: { limit } }).then((r) => r.data),
   create: (body) => api.post("/tasks", body).then((r) => r.data),
+  update: (id, body) => api.patch(`/tasks/${id}`, body).then((r) => r.data),
   delete: (id) => api.delete(`/tasks/${id}`).then((r) => r.data),
   togglePaid: (taskId, discordUserId) =>
     api.post(`/tasks/${taskId}/assignees/${discordUserId}/toggle-paid`).then((r) => r.data),

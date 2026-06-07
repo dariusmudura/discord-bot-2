@@ -1647,6 +1647,8 @@ async def create_task(payload: TaskCreate, sess=Depends(get_session)):
     for uid in payload.assignee_user_ids:
         ok = False
         err = None
+        dm_channel_id = None
+        dm_message_id = None
         try:
             dm_create = await discord_bot_request(
                 "POST", "/users/@me/channels", json={"recipient_id": uid}
@@ -1667,6 +1669,11 @@ async def create_task(payload: TaskCreate, sess=Depends(get_session)):
                     json={"content": personalized},
                 )
                 ok = msg.status_code in (200, 201)
+                if ok:
+                    try:
+                        dm_message_id = msg.json().get("id")
+                    except Exception:
+                        dm_message_id = None
                 if not ok:
                     err = f"send_failed_{msg.status_code}"
             else:
@@ -1679,6 +1686,8 @@ async def create_task(payload: TaskCreate, sess=Depends(get_session)):
             "nume": name_by_id.get(uid),
             "dm_sent": ok,
             "error": err,
+            "dm_channel_id": dm_channel_id,
+            "dm_message_id": dm_message_id,
         })
 
     # Channel announcement
@@ -1706,7 +1715,14 @@ async def create_task(payload: TaskCreate, sess=Depends(get_session)):
                 f"/channels/{payload.channel_id}/messages",
                 json={"content": mentions, "embeds": [embed]},
             )
-            channel_announcement = {"ok": r.status_code in (200, 201), "status": r.status_code}
+            ok_ch = r.status_code in (200, 201)
+            ch_message_id = None
+            if ok_ch:
+                try:
+                    ch_message_id = r.json().get("id")
+                except Exception:
+                    ch_message_id = None
+            channel_announcement = {"ok": ok_ch, "status": r.status_code, "message_id": ch_message_id}
         except Exception as e:
             channel_announcement = {"ok": False, "error": str(e)}
 
@@ -1738,6 +1754,114 @@ async def delete_task(task_id: str, sess=Depends(get_session)):
     if r.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Task not found")
     return {"ok": True}
+
+
+class TaskUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=200)
+    description: Optional[str] = Field(None, min_length=1, max_length=2000)
+    deadline: Optional[str] = None  # pass empty string to clear
+
+
+@api.patch("/tasks/{task_id}")
+async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_session)):
+    """Edit a task's title/description/deadline. Edits all existing Discord messages
+    (channel announcement + each DM) in place — does NOT send new messages."""
+    task = await db.weekly_tasks.find_one({"id": task_id}, {"_id": 0})
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    actor = sess.get("username") or "admin"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    new_title = payload.title.strip() if payload.title is not None else task.get("title")
+    new_desc = payload.description.strip() if payload.description is not None else task.get("description")
+    # deadline: None means "not provided", empty string means "clear it"
+    if payload.deadline is None:
+        new_deadline = task.get("deadline")
+    else:
+        new_deadline = payload.deadline.strip() or None
+
+    if not new_title or not new_desc:
+        raise HTTPException(status_code=400, detail="Titlu și descriere sunt obligatorii.")
+
+    # Persist updates
+    await db.weekly_tasks.update_one(
+        {"id": task_id},
+        {"$set": {
+            "title": new_title,
+            "description": new_desc,
+            "deadline": new_deadline,
+            "edited_at": now_iso,
+            "edited_by": actor,
+        }},
+    )
+
+    edits = {"channel_edited": None, "dm_edited": 0, "dm_failed": 0, "dm_skipped": 0}
+
+    # Edit channel announcement (if any)
+    ch_id = task.get("channel_id")
+    ch_msg_id = (task.get("channel_announcement") or {}).get("message_id")
+    if ch_id and ch_msg_id:
+        try:
+            embed = {
+                "title": f"📋 Task săptămânal — {new_title}",
+                "description": new_desc,
+                "color": 0x10B981,
+                "fields": [],
+                "footer": {"text": f"Acordat de {task.get('created_by') or actor} • Editat de {actor}"},
+                "timestamp": task.get("created_at") or now_iso,
+            }
+            assignees = task.get("assignees") or []
+            names_line = ", ".join([
+                a.get("nume") or a.get("discord_username") or f"<@{a.get('discord_user_id')}>"
+                for a in assignees
+            ])
+            embed["fields"].append({"name": "Membri", "value": (names_line[:1024] or "—"), "inline": False})
+            if new_deadline:
+                embed["fields"].append({"name": "Termen", "value": new_deadline, "inline": True})
+            mentions = " ".join([f"<@{a.get('discord_user_id')}>" for a in assignees if a.get("discord_user_id")])
+            r = await discord_bot_request(
+                "PATCH",
+                f"/channels/{ch_id}/messages/{ch_msg_id}",
+                json={"content": mentions, "embeds": [embed]},
+            )
+            edits["channel_edited"] = r.status_code in (200, 201)
+        except Exception as e:
+            logger.warning(f"Channel message edit failed: {e}")
+            edits["channel_edited"] = False
+
+    # Edit DM message per assignee that has a stored message_id
+    assignees = task.get("assignees") or []
+    for a in assignees:
+        dm_ch = a.get("dm_channel_id")
+        dm_msg = a.get("dm_message_id")
+        if not (dm_ch and dm_msg):
+            edits["dm_skipped"] += 1
+            continue
+        try:
+            personalized = (
+                f"📋 **Task săptămânal — {new_title}**\n\n"
+                f"Salut, **{a.get('nume') or 'membru'}**! Task-ul tău:\n\n"
+                f"{new_desc}\n"
+            )
+            if new_deadline:
+                personalized += f"\n⏰ **Termen:** {new_deadline}\n"
+            personalized += f"\n_— Acordat de {task.get('created_by') or actor} (editat de {actor})_"
+            r = await discord_bot_request(
+                "PATCH",
+                f"/channels/{dm_ch}/messages/{dm_msg}",
+                json={"content": personalized},
+            )
+            if r.status_code in (200, 201):
+                edits["dm_edited"] += 1
+            else:
+                edits["dm_failed"] += 1
+        except Exception as e:
+            logger.warning(f"DM edit failed for {a.get('discord_user_id')}: {e}")
+            edits["dm_failed"] += 1
+
+    updated = await db.weekly_tasks.find_one({"id": task_id}, {"_id": 0})
+    return {"task": updated, "edits": edits}
 
 
 @api.post("/tasks/{task_id}/assignees/{discord_user_id}/toggle-paid")

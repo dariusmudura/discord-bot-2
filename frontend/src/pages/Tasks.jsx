@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Wallet,
   Undo2,
+  Pencil,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "../components/ui/button";
@@ -27,6 +28,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from "../components/ui/dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -69,6 +78,58 @@ export default function Tasks() {
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [expanded, setExpanded] = useState(new Set());
   const [togglingPaid, setTogglingPaid] = useState(new Set());
+
+  // Edit task state
+  const [editing, setEditing] = useState(null); // task being edited
+  const [editTitle, setEditTitle] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+  const [editDeadline, setEditDeadline] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+
+  const openEdit = (t) => {
+    setEditing(t);
+    setEditTitle(t.title || "");
+    setEditDescription(t.description || "");
+    setEditDeadline(t.deadline || "");
+  };
+
+  const closeEdit = () => {
+    setEditing(null);
+    setEditTitle("");
+    setEditDescription("");
+    setEditDeadline("");
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    if (!editTitle.trim() || !editDescription.trim()) {
+      toast.error("Titlu și descriere sunt obligatorii.");
+      return;
+    }
+    setEditSaving(true);
+    try {
+      const res = await tasksApi.update(editing.id, {
+        title: editTitle.trim(),
+        description: editDescription.trim(),
+        deadline: editDeadline.trim(),
+      });
+      // Update in state
+      setHistory((prev) => prev.map((t) => (t.id === editing.id ? res.task : t)));
+      const e = res.edits || {};
+      const parts = [];
+      if (e.channel_edited === true) parts.push("canal editat");
+      else if (e.channel_edited === false) parts.push("canal eșuat");
+      if (e.dm_edited) parts.push(`${e.dm_edited} DM editate`);
+      if (e.dm_failed) parts.push(`${e.dm_failed} DM eșuate`);
+      if (e.dm_skipped) parts.push(`${e.dm_skipped} fără ID stocat`);
+      toast.success("Task actualizat" + (parts.length ? ` (${parts.join(", ")}).` : "."));
+      closeEdit();
+    } catch (err) {
+      toast.error(err.response?.data?.detail || "Eroare la editare");
+    } finally {
+      setEditSaving(false);
+    }
+  };
 
   const togglePaid = async (taskId, discordUserId) => {
     const key = `${taskId}:${discordUserId}`;
@@ -143,16 +204,22 @@ export default function Tasks() {
 
   const nicknameMap = useMemo(() => buildNicknameMap(members), [members]);
 
+  // Exclude Jefe (7) and Subjefe (6) from weekly task assignment
+  const assignableMembers = useMemo(
+    () => members.filter((m) => (m.rank_priority || 0) < 6),
+    [members],
+  );
+
   const filteredMembers = useMemo(() => {
-    if (!search.trim()) return members;
+    if (!search.trim()) return assignableMembers;
     const q = search.toLowerCase();
-    return members.filter(
+    return assignableMembers.filter(
       (m) =>
         (m.nume || "").toLowerCase().includes(q) ||
         (m.nickname || "").toLowerCase().includes(q) ||
         (m.discord_username || "").toLowerCase().includes(q),
     );
-  }, [members, search]);
+  }, [assignableMembers, search]);
 
   const toggleMember = (id) => {
     setSelectedIds((prev) => {
@@ -320,7 +387,7 @@ export default function Tasks() {
             <div className="border-t border-[#262626] pt-4">
               <div className="flex items-center justify-between mb-3">
                 <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono">
-                  Destinatari ({selectedIds.size} / {members.length})
+                  Destinatari ({selectedIds.size} / {assignableMembers.length})
                 </div>
                 <button
                   onClick={toggleAllVisible}
@@ -350,7 +417,7 @@ export default function Tasks() {
               <div className="max-h-72 overflow-y-auto space-y-1 border border-[#262626] rounded-md bg-[#050505] p-2">
                 {filteredMembers.length === 0 ? (
                   <div className="text-center py-6 text-sm text-neutral-500">
-                    {members.length === 0 ? "Niciun membru aprobat." : "Niciun rezultat."}
+                    {assignableMembers.length === 0 ? "Niciun membru eligibil (Jefe și Subjefe sunt excluși)." : "Niciun rezultat."}
                   </div>
                 ) : (
                   filteredMembers.map((m) => {
@@ -435,6 +502,14 @@ export default function Tasks() {
                             <div className="font-medium text-sm truncate">{t.title}</div>
                           </button>
                           <button
+                            onClick={() => openEdit(t)}
+                            data-testid={`task-edit-${t.id}`}
+                            className="text-neutral-500 hover:text-amber-400 shrink-0"
+                            title="Editează task (și mesajele Discord)"
+                          >
+                            <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          </button>
+                          <button
                             onClick={() => setConfirmDelete(t)}
                             data-testid={`task-delete-${t.id}`}
                             className="text-neutral-500 hover:text-red-400 shrink-0"
@@ -445,6 +520,11 @@ export default function Tasks() {
                         </div>
                         <div className="text-[11px] text-neutral-500 mono mb-2 pl-5">
                           {fullDateTime(t.created_at)} • {t.created_by}
+                          {t.edited_at && (
+                            <span className="ml-1 text-amber-400" title={`Editat ${fullDateTime(t.edited_at)} de ${t.edited_by || ""}`}>
+                              • editat
+                            </span>
+                          )}
                         </div>
                         {!isExpanded && (
                           <p className="text-xs text-neutral-400 line-clamp-2 mb-2 pl-5">
@@ -560,6 +640,82 @@ export default function Tasks() {
           </div>
         </div>
       )}
+
+      <Dialog open={!!editing} onOpenChange={(o) => !o && closeEdit()}>
+        <DialogContent
+          data-testid="task-edit-dialog"
+          className="bg-[#050505] border-[#262626] max-w-lg"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-xl tracking-tight">Editează task</DialogTitle>
+            <DialogDescription className="text-neutral-500">
+              Modificările vor fi aplicate și în mesajele Discord existente (canal + DM-uri). Nu se trimit mesaje noi.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 mt-2">
+            <div>
+              <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                Titlu
+              </label>
+              <Input
+                data-testid="task-edit-title"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                maxLength={200}
+                className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                Descriere
+              </label>
+              <Textarea
+                data-testid="task-edit-description"
+                value={editDescription}
+                onChange={(e) => setEditDescription(e.target.value)}
+                rows={6}
+                maxLength={2000}
+                className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30 resize-none"
+              />
+              <div className="text-[10px] text-neutral-600 mono mt-1 text-right">
+                {editDescription.length}/2000
+              </div>
+            </div>
+            <div>
+              <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1.5 block">
+                Termen (gol = șterge termenul)
+              </label>
+              <Input
+                data-testid="task-edit-deadline"
+                value={editDeadline}
+                onChange={(e) => setEditDeadline(e.target.value)}
+                placeholder="Ex: Duminică 23:59"
+                maxLength={120}
+                className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30"
+              />
+            </div>
+          </div>
+          <DialogFooter className="mt-4">
+            <Button
+              variant="outline"
+              onClick={closeEdit}
+              disabled={editSaving}
+              className="bg-transparent border-[#262626] hover:bg-[#1A1A1A]"
+            >
+              Anulează
+            </Button>
+            <Button
+              onClick={saveEdit}
+              disabled={editSaving}
+              data-testid="task-edit-save"
+              className="bg-amber-600 hover:bg-amber-500 text-white"
+            >
+              <Pencil className="w-4 h-4 mr-2" />
+              {editSaving ? "Se salvează..." : "Salvează și editează pe Discord"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog open={!!confirmDelete} onOpenChange={(o) => !o && setConfirmDelete(null)}>
         <AlertDialogContent className="bg-[#050505] border-[#262626]">
