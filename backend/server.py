@@ -1796,11 +1796,85 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
         }},
     )
 
-    edits = {"channel_edited": None, "dm_edited": 0, "dm_failed": 0, "dm_skipped": 0}
+    edits = {"channel_edited": None, "dm_edited": 0, "dm_failed": 0, "dm_skipped": 0, "dm_backfilled": 0, "channel_backfilled": False}
 
-    # Edit channel announcement (if any)
+    old_title = task.get("title") or ""
+
+    async def _get_bot_user_id() -> Optional[str]:
+        try:
+            r = await discord_bot_request("GET", "/users/@me")
+            if r.status_code == 200:
+                return r.json().get("id")
+        except Exception as e:
+            logger.warning(f"Could not fetch bot user id: {e}")
+        return None
+
+    bot_user_id = await _get_bot_user_id()
+
+    async def _find_channel_message_id() -> Optional[str]:
+        """Search the channel for the bot's announcement matching the OLD title."""
+        if not (ch_id and bot_user_id):
+            return None
+        try:
+            r = await discord_bot_request("GET", f"/channels/{ch_id}/messages?limit=100")
+            if r.status_code != 200:
+                return None
+            target_prefix = f"📋 Task săptămânal — {old_title}"
+            for m in r.json():
+                author = (m.get("author") or {}).get("id")
+                if author != bot_user_id:
+                    continue
+                for e in (m.get("embeds") or []):
+                    title = e.get("title") or ""
+                    if title.strip().startswith(target_prefix.strip()) or title.strip() == target_prefix.strip():
+                        return m.get("id")
+            return None
+        except Exception as e:
+            logger.warning(f"Channel backfill search failed: {e}")
+            return None
+
+    async def _find_dm_message_id(dm_channel_id: str) -> Optional[str]:
+        """Search the DM channel for the bot's task message matching the OLD title."""
+        if not (dm_channel_id and bot_user_id):
+            return None
+        try:
+            r = await discord_bot_request("GET", f"/channels/{dm_channel_id}/messages?limit=50")
+            if r.status_code != 200:
+                return None
+            target_prefix = f"📋 **Task săptămânal — {old_title}**"
+            for m in r.json():
+                author = (m.get("author") or {}).get("id")
+                if author != bot_user_id:
+                    continue
+                content = m.get("content") or ""
+                if content.startswith(target_prefix):
+                    return m.get("id")
+            return None
+        except Exception as e:
+            logger.warning(f"DM backfill search failed: {e}")
+            return None
+
+    async def _ensure_dm_channel_id(uid: str) -> Optional[str]:
+        try:
+            r = await discord_bot_request("POST", "/users/@me/channels", json={"recipient_id": uid})
+            if r.status_code == 200:
+                return r.json().get("id")
+        except Exception as e:
+            logger.warning(f"DM channel open failed for {uid}: {e}")
+        return None
+
+    # Edit channel announcement (if any). Backfill message ID if missing.
     ch_id = task.get("channel_id")
     ch_msg_id = (task.get("channel_announcement") or {}).get("message_id")
+    if ch_id and not ch_msg_id:
+        ch_msg_id = await _find_channel_message_id()
+        if ch_msg_id:
+            edits["channel_backfilled"] = True
+            await db.weekly_tasks.update_one(
+                {"id": task_id},
+                {"$set": {"channel_announcement.message_id": ch_msg_id, "channel_announcement.ok": True}},
+            )
+
     if ch_id and ch_msg_id:
         try:
             embed = {
@@ -1811,15 +1885,15 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
                 "footer": {"text": f"Acordat de {task.get('created_by') or actor} • Editat de {actor}"},
                 "timestamp": task.get("created_at") or now_iso,
             }
-            assignees = task.get("assignees") or []
+            assignees_for_embed = task.get("assignees") or []
             names_line = ", ".join([
                 a.get("nume") or a.get("discord_username") or f"<@{a.get('discord_user_id')}>"
-                for a in assignees
+                for a in assignees_for_embed
             ])
             embed["fields"].append({"name": "Membri", "value": (names_line[:1024] or "—"), "inline": False})
             if new_deadline:
                 embed["fields"].append({"name": "Termen", "value": new_deadline, "inline": True})
-            mentions = " ".join([f"<@{a.get('discord_user_id')}>" for a in assignees if a.get("discord_user_id")])
+            mentions = " ".join([f"<@{a.get('discord_user_id')}>" for a in assignees_for_embed if a.get("discord_user_id")])
             r = await discord_bot_request(
                 "PATCH",
                 f"/channels/{ch_id}/messages/{ch_msg_id}",
@@ -1830,14 +1904,36 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
             logger.warning(f"Channel message edit failed: {e}")
             edits["channel_edited"] = False
 
-    # Edit DM message per assignee that has a stored message_id
+    # Edit DM messages. Backfill missing channel/message IDs by searching DM history.
     assignees = task.get("assignees") or []
-    for a in assignees:
+    for idx, a in enumerate(assignees):
+        uid = a.get("discord_user_id")
         dm_ch = a.get("dm_channel_id")
         dm_msg = a.get("dm_message_id")
+
+        # Backfill DM channel ID if missing
+        if not dm_ch and uid:
+            dm_ch = await _ensure_dm_channel_id(uid)
+
+        # Backfill DM message ID if missing
+        if dm_ch and not dm_msg:
+            dm_msg = await _find_dm_message_id(dm_ch)
+
         if not (dm_ch and dm_msg):
             edits["dm_skipped"] += 1
             continue
+
+        # Persist backfilled IDs so future edits skip the search
+        if (not a.get("dm_channel_id")) or (not a.get("dm_message_id")):
+            edits["dm_backfilled"] += 1
+            await db.weekly_tasks.update_one(
+                {"id": task_id},
+                {"$set": {
+                    f"assignees.{idx}.dm_channel_id": dm_ch,
+                    f"assignees.{idx}.dm_message_id": dm_msg,
+                }},
+            )
+
         try:
             personalized = (
                 f"📋 **Task săptămânal — {new_title}**\n\n"
@@ -1857,7 +1953,7 @@ async def update_task(task_id: str, payload: TaskUpdate, sess=Depends(get_sessio
             else:
                 edits["dm_failed"] += 1
         except Exception as e:
-            logger.warning(f"DM edit failed for {a.get('discord_user_id')}: {e}")
+            logger.warning(f"DM edit failed for {uid}: {e}")
             edits["dm_failed"] += 1
 
     updated = await db.weekly_tasks.find_one({"id": task_id}, {"_id": 0})
