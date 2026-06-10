@@ -80,6 +80,8 @@ class CVOut(BaseModel):
     submitted_at: str
     processed_at: Optional[str] = None
     processed_by: Optional[str] = None
+    edited_at: Optional[str] = None
+    edited_by: Optional[str] = None
     deleted_at: Optional[str] = None
 
 
@@ -650,6 +652,45 @@ async def delete_cv(cv_id: str, sess=Depends(get_session)):
         "deleted_by": sess["username"],
     })
     return {"ok": True}
+
+
+class CVUpdate(BaseModel):
+    nume: Optional[str] = Field(None, min_length=1, max_length=120)
+    telefon: Optional[str] = Field(None, min_length=1, max_length=40)
+    luni_in_oras: Optional[str] = Field(None, min_length=1, max_length=120)
+    poza_buletin: Optional[str] = Field(None, min_length=1, max_length=1000)
+
+
+@api.patch("/cvs/{cv_id}", response_model=CVOut)
+async def update_cv(cv_id: str, payload: CVUpdate, sess=Depends(get_session)):
+    cv = await db.cv_submissions.find_one({"id": cv_id}, {"_id": 0})
+    if not cv:
+        raise HTTPException(status_code=404, detail="CV not found")
+    if cv.get("deleted_at"):
+        raise HTTPException(status_code=400, detail="CV is in trash")
+
+    update_fields: dict = {}
+    for k in ("nume", "telefon", "luni_in_oras", "poza_buletin"):
+        v = getattr(payload, k)
+        if v is not None:
+            v = v.strip()
+            if not v:
+                raise HTTPException(status_code=400, detail=f"Câmpul '{k}' nu poate fi gol.")
+            update_fields[k] = v
+
+    if not update_fields:
+        raise HTTPException(status_code=400, detail="Niciun câmp de modificat.")
+
+    update_fields["edited_at"] = datetime.now(timezone.utc).isoformat()
+    update_fields["edited_by"] = sess.get("username") or "admin"
+
+    updated = await db.cv_submissions.find_one_and_update(
+        {"id": cv_id},
+        {"$set": update_fields},
+        return_document=True,
+        projection={"_id": 0},
+    )
+    return updated
 
 
 class BatchAction(BaseModel):

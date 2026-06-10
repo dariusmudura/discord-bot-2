@@ -19,6 +19,7 @@ import {
 } from "../components/ui/alert-dialog";
 import { Checkbox } from "../components/ui/checkbox";
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { StatusBadge } from "../components/StatusBadge";
 import { StatusFilterChips } from "../components/StatusFilterChips";
 import { TableFilters, applyFilters } from "../components/TableFilters";
@@ -26,7 +27,7 @@ import { BulkActionBar } from "../components/BulkActionBar";
 import { ViewControls, sortItems, isUrgent } from "../components/ViewControls";
 import {
   Check, X, Eye, FileText, ExternalLink, Trash2,
-  Phone, Calendar, Home, AlertOctagon,
+  Phone, Calendar, Home, AlertOctagon, Pencil, Save,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -73,6 +74,50 @@ export default function CVs() {
   const [acting, setActing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [confirmBulk, setConfirmBulk] = useState(null);
+
+  // Edit CV state
+  const [editMode, setEditMode] = useState(false);
+  const [editForm, setEditForm] = useState({ nume: "", telefon: "", luni_in_oras: "", poza_buletin: "" });
+  const [editSaving, setEditSaving] = useState(false);
+
+  const startEdit = (cv) => {
+    setEditForm({
+      nume: cv.nume || "",
+      telefon: cv.telefon || "",
+      luni_in_oras: cv.luni_in_oras || "",
+      poza_buletin: cv.poza_buletin || "",
+    });
+    setEditMode(true);
+  };
+
+  const cancelEdit = () => {
+    setEditMode(false);
+  };
+
+  const saveEdit = async () => {
+    if (!selected) return;
+    if (!editForm.nume.trim() || !editForm.telefon.trim() || !editForm.luni_in_oras.trim() || !editForm.poza_buletin.trim()) {
+      toast.error("Toate câmpurile sunt obligatorii.");
+      return;
+    }
+    setEditSaving(true);
+    try {
+      const updated = await cvApi.update(selected.id, {
+        nume: editForm.nume.trim(),
+        telefon: editForm.telefon.trim(),
+        luni_in_oras: editForm.luni_in_oras.trim(),
+        poza_buletin: editForm.poza_buletin.trim(),
+      });
+      setSelected(updated);
+      setEditMode(false);
+      toast.success("CV-ul a fost actualizat.");
+      load();
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Eroare la editare.");
+    } finally {
+      setEditSaving(false);
+    }
+  };
   const [search, setSearch] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -379,7 +424,7 @@ export default function CVs() {
         canApproveReject={status === "pending"}
       />
 
-      <Dialog open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
+      <Dialog open={!!selected} onOpenChange={(o) => { if (!o) { setSelected(null); setEditMode(false); } }}>
         <DialogContent data-testid="cv-detail-modal" className="bg-[#050505] border-[#262626] max-w-lg">
           <DialogHeader>
             <DialogTitle className="text-xl tracking-tight">Detalii Depunere CV</DialogTitle>
@@ -389,28 +434,72 @@ export default function CVs() {
           </DialogHeader>
           {selected && (
             <div className="space-y-4 mt-2">
-              <div className="grid grid-cols-2 gap-4">
-                <Field label="Nume" value={selected.nume} />
-                <Field label="Telefon" value={selected.telefon} mono />
-                <Field label="Luni în oraș" value={selected.luni_in_oras} />
-                <div>
-                  <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1">Status</div>
-                  <StatusBadge status={selected.status} />
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-2">Poză buletin</div>
-                <a href={selected.poza_buletin} target="_blank" rel="noreferrer"
-                  className="block border border-[#262626] rounded-md overflow-hidden hover:border-[#404040] transition-all group">
-                  <img src={selected.poza_buletin} alt="Buletin"
-                    className="w-full max-h-64 object-contain bg-[#0A0A0A]"
-                    onError={(e) => { e.currentTarget.style.display = "none"; }} />
-                  <div className="flex items-center justify-between px-3 py-2 bg-[#0A0A0A] border-t border-[#262626] text-xs">
-                    <span className="text-neutral-500 mono truncate">{selected.poza_buletin}</span>
-                    <ExternalLink className="w-3 h-3 text-neutral-500 group-hover:text-white" />
+              {!editMode ? (
+                <>
+                  <div className="grid grid-cols-2 gap-4">
+                    <Field label="Nume" value={selected.nume} />
+                    <Field label="Telefon" value={selected.telefon} mono />
+                    <Field label="Luni în oraș" value={selected.luni_in_oras} />
+                    <div>
+                      <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1">Status</div>
+                      <StatusBadge status={selected.status} />
+                    </div>
                   </div>
-                </a>
-              </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-2">Poză buletin</div>
+                    <a href={selected.poza_buletin} target="_blank" rel="noreferrer"
+                      className="block border border-[#262626] rounded-md overflow-hidden hover:border-[#404040] transition-all group">
+                      <img src={selected.poza_buletin} alt="Buletin"
+                        className="w-full max-h-64 object-contain bg-[#0A0A0A]"
+                        onError={(e) => { e.currentTarget.style.display = "none"; }} />
+                      <div className="flex items-center justify-between px-3 py-2 bg-[#0A0A0A] border-t border-[#262626] text-xs">
+                        <span className="text-neutral-500 mono truncate">{selected.poza_buletin}</span>
+                        <ExternalLink className="w-3 h-3 text-neutral-500 group-hover:text-white" />
+                      </div>
+                    </a>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <EditField
+                    label="Nume"
+                    value={editForm.nume}
+                    onChange={(v) => setEditForm((f) => ({ ...f, nume: v }))}
+                    testid="edit-cv-nume"
+                    maxLength={120}
+                  />
+                  <EditField
+                    label="Telefon"
+                    value={editForm.telefon}
+                    onChange={(v) => setEditForm((f) => ({ ...f, telefon: v }))}
+                    testid="edit-cv-telefon"
+                    maxLength={40}
+                    mono
+                  />
+                  <EditField
+                    label="Luni în oraș"
+                    value={editForm.luni_in_oras}
+                    onChange={(v) => setEditForm((f) => ({ ...f, luni_in_oras: v }))}
+                    testid="edit-cv-luni"
+                    maxLength={120}
+                  />
+                  <EditField
+                    label="URL Poză buletin"
+                    value={editForm.poza_buletin}
+                    onChange={(v) => setEditForm((f) => ({ ...f, poza_buletin: v }))}
+                    testid="edit-cv-poza"
+                    maxLength={1000}
+                    mono
+                  />
+                  {editForm.poza_buletin && (
+                    <div className="border border-[#262626] rounded-md overflow-hidden">
+                      <img src={editForm.poza_buletin} alt="Previzualizare buletin"
+                        className="w-full max-h-48 object-contain bg-[#0A0A0A]"
+                        onError={(e) => { e.currentTarget.style.display = "none"; }} />
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="text-xs text-neutral-500 mono pt-2 border-t border-[#262626]">
                 Depus la {fullDateTime(selected.submitted_at)}
               </div>
@@ -419,24 +508,52 @@ export default function CVs() {
                   Procesat de {selected.processed_by} la {fullDateTime(selected.processed_at)}
                 </div>
               )}
-              {selected.status === "pending" && (
+              {selected.edited_at && (
+                <div className="text-xs text-amber-400 mono">
+                  Editat de {selected.edited_by} la {fullDateTime(selected.edited_at)}
+                </div>
+              )}
+              {!editMode && (
+                <>
+                  <div className="pt-3 border-t border-[#262626]">
+                    <Button data-testid="edit-cv-button" onClick={() => startEdit(selected)} disabled={acting} variant="outline"
+                      className="w-full bg-transparent border-amber-500/30 text-amber-300 hover:bg-amber-500/10 hover:border-amber-500/50">
+                      <Pencil className="w-4 h-4 mr-2" />Editează CV
+                    </Button>
+                  </div>
+                  {selected.status === "pending" && (
+                    <div className="flex gap-3">
+                      <Button data-testid="approve-cv-button" onClick={() => approve(selected.id)} disabled={acting}
+                        className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white">
+                        <Check className="w-4 h-4 mr-2" />Aprobă
+                      </Button>
+                      <Button data-testid="reject-cv-button" onClick={() => reject(selected.id)} disabled={acting} variant="outline"
+                        className="flex-1 bg-transparent border-red-500/30 text-red-400 hover:bg-red-500/10 hover:border-red-500/50">
+                        <X className="w-4 h-4 mr-2" />Respinge
+                      </Button>
+                    </div>
+                  )}
+                  <div>
+                    <Button data-testid="delete-cv-button" onClick={() => setConfirmDelete(selected)} disabled={acting} variant="outline"
+                      className="w-full bg-transparent border-red-500/30 text-red-400 hover:bg-red-500/10 hover:border-red-500/50">
+                      <Trash2 className="w-4 h-4 mr-2" />Șterge definitiv
+                    </Button>
+                  </div>
+                </>
+              )}
+              {editMode && (
                 <div className="flex gap-3 pt-3 border-t border-[#262626]">
-                  <Button data-testid="approve-cv-button" onClick={() => approve(selected.id)} disabled={acting}
-                    className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white">
-                    <Check className="w-4 h-4 mr-2" />Aprobă
+                  <Button data-testid="cancel-edit-cv" onClick={cancelEdit} disabled={editSaving} variant="outline"
+                    className="flex-1 bg-transparent border-[#262626] hover:bg-[#1A1A1A]">
+                    Anulează
                   </Button>
-                  <Button data-testid="reject-cv-button" onClick={() => reject(selected.id)} disabled={acting} variant="outline"
-                    className="flex-1 bg-transparent border-red-500/30 text-red-400 hover:bg-red-500/10 hover:border-red-500/50">
-                    <X className="w-4 h-4 mr-2" />Respinge
+                  <Button data-testid="save-edit-cv" onClick={saveEdit} disabled={editSaving}
+                    className="flex-1 bg-amber-600 hover:bg-amber-500 text-white">
+                    <Save className="w-4 h-4 mr-2" />
+                    {editSaving ? "Se salvează..." : "Salvează"}
                   </Button>
                 </div>
               )}
-              <div className="pt-3 border-t border-[#262626]">
-                <Button data-testid="delete-cv-button" onClick={() => setConfirmDelete(selected)} disabled={acting} variant="outline"
-                  className="w-full bg-transparent border-red-500/30 text-red-400 hover:bg-red-500/10 hover:border-red-500/50">
-                  <Trash2 className="w-4 h-4 mr-2" />Șterge definitiv
-                </Button>
-              </div>
             </div>
           )}
         </DialogContent>
@@ -486,5 +603,18 @@ const Field = ({ label, value, mono }) => (
   <div>
     <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1">{label}</div>
     <div className={`text-sm ${mono ? "mono" : ""}`}>{value}</div>
+  </div>
+);
+
+const EditField = ({ label, value, onChange, testid, maxLength, mono }) => (
+  <div>
+    <label className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono mb-1 block">{label}</label>
+    <Input
+      data-testid={testid}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      maxLength={maxLength}
+      className={`bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30 ${mono ? "font-mono text-xs" : ""}`}
+    />
   </div>
 );

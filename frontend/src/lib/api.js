@@ -32,6 +32,7 @@ export const cvApi = {
   list: (status) => api.get("/cvs", { params: status ? { status } : {} }).then((r) => r.data),
   approve: (id) => api.post(`/cvs/${id}/approve`).then((r) => r.data),
   reject: (id) => api.post(`/cvs/${id}/reject`).then((r) => r.data),
+  update: (id, body) => api.patch(`/cvs/${id}`, body).then((r) => r.data),
   delete: (id) => api.delete(`/cvs/${id}`).then((r) => r.data),
   batch: (action, ids) => api.post("/cvs/batch", { action, ids }).then((r) => r.data),
 };
