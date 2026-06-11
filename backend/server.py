@@ -2650,6 +2650,7 @@ class ActionUpdate(BaseModel):
     total_cules: Optional[str] = None
     note: Optional[str] = None
     locatie: Optional[str] = None
+    member_ids: Optional[List[str]] = None  # full replacement of attendees list
 
 
 @api.patch("/actions/{action_id}")
@@ -2665,6 +2666,38 @@ async def update_action(action_id: str, payload: ActionUpdate, sess=Depends(get_
         update_data["note"] = payload.note
     if payload.locatie is not None:
         update_data["locatie"] = payload.locatie
+
+    # Replace members list (full replacement) using approved CV data for names
+    if payload.member_ids is not None:
+        new_ids = [str(u) for u in payload.member_ids if u]
+        # Preserve existing rich data where possible; look up missing ones in CVs
+        existing_by_id = {m.get("discord_user_id"): m for m in (action.get("members") or [])}
+        missing = [uid for uid in new_ids if uid not in existing_by_id]
+        lookup_by_id: dict[str, dict] = {}
+        if missing:
+            cvs = await db.cv_submissions.find(
+                {"discord_user_id": {"$in": missing}, "status": "approved"},
+                {"_id": 0, "discord_user_id": 1, "discord_username": 1, "nume": 1, "processed_at": 1},
+            ).sort("processed_at", -1).to_list(length=None)
+            for c in cvs:
+                uid = c.get("discord_user_id")
+                if uid and uid not in lookup_by_id:
+                    lookup_by_id[uid] = c
+        new_members = []
+        for uid in new_ids:
+            if uid in existing_by_id:
+                new_members.append(existing_by_id[uid])
+            elif uid in lookup_by_id:
+                c = lookup_by_id[uid]
+                new_members.append({
+                    "discord_user_id": uid,
+                    "discord_username": c.get("discord_username"),
+                    "nume": c.get("nume"),
+                })
+            else:
+                new_members.append({"discord_user_id": uid})
+        update_data["members"] = new_members
+
     if not update_data:
         raise HTTPException(status_code=400, detail="Nimic de actualizat.")
 
@@ -2682,6 +2715,7 @@ async def update_action(action_id: str, payload: ActionUpdate, sess=Depends(get_
         names_line = ", ".join(
             [m.get("nume") or m.get("discord_username") or f"<@{m['discord_user_id']}>" for m in members_data]
         ) or "_— niciun membru —_"
+        mentions = " ".join([f"<@{m['discord_user_id']}>" for m in members_data if m.get("discord_user_id")])
         embed = {
             "title": f"📍 Acțiune — {updated.get('locatie')}",
             "color": 0x10B981,
@@ -2700,7 +2734,7 @@ async def update_action(action_id: str, payload: ActionUpdate, sess=Depends(get_
             await discord_bot_request(
                 "PATCH",
                 f"/channels/{ch_id}/messages/{msg_id}",
-                json={"embeds": [embed]},
+                json={"content": mentions or None, "embeds": [embed]},
             )
         except Exception as e:
             logger.warning(f"Could not update action message: {e}")

@@ -79,6 +79,8 @@ export default function Actions() {
   const [editingId, setEditingId] = useState(null);
   const [editTotal, setEditTotal] = useState("");
   const [editNote, setEditNote] = useState("");
+  const [editMemberIds, setEditMemberIds] = useState(new Set());
+  const [editMemberSearch, setEditMemberSearch] = useState("");
 
   const load = async () => {
     setLoading(true);
@@ -202,12 +204,25 @@ export default function Actions() {
     setEditingId(a.id);
     setEditTotal(a.total_cules || "");
     setEditNote(a.note || "");
+    setEditMemberIds(new Set((a.members || []).map((m) => m.discord_user_id)));
+    setEditMemberSearch("");
   };
 
   const cancelEdit = () => {
     setEditingId(null);
     setEditTotal("");
     setEditNote("");
+    setEditMemberIds(new Set());
+    setEditMemberSearch("");
+  };
+
+  const toggleEditMember = (uid) => {
+    setEditMemberIds((prev) => {
+      const n = new Set(prev);
+      if (n.has(uid)) n.delete(uid);
+      else n.add(uid);
+      return n;
+    });
   };
 
   const saveEdit = async (id) => {
@@ -215,9 +230,10 @@ export default function Actions() {
       const updated = await actionsApi.update(id, {
         total_cules: editTotal,
         note: editNote,
+        member_ids: Array.from(editMemberIds),
       });
       setHistory((prev) => prev.map((a) => (a.id === id ? updated : a)));
-      toast.success("Acțiune actualizată.");
+      toast.success("Acțiune actualizată — mesajul Discord a fost editat.");
       cancelEdit();
     } catch (e) {
       toast.error(e.response?.data?.detail || "Eroare la salvare");
@@ -567,6 +583,66 @@ export default function Actions() {
                                   rows={2}
                                   className="bg-[#0A0A0A] border-[#262626] focus-visible:ring-amber-500/30 resize-none"
                                 />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between mb-1">
+                                  <div className="text-[10px] uppercase tracking-[0.18em] text-neutral-500 mono">
+                                    Persoane prezente ({editMemberIds.size})
+                                  </div>
+                                </div>
+                                <div className="relative mb-1.5">
+                                  <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 text-neutral-600" />
+                                  <Input
+                                    data-testid={`action-edit-member-search-${a.id}`}
+                                    value={editMemberSearch}
+                                    onChange={(e) => setEditMemberSearch(e.target.value)}
+                                    placeholder="Caută…"
+                                    className="bg-[#0A0A0A] border-[#262626] pl-6 h-7 text-xs focus-visible:ring-amber-500/30"
+                                  />
+                                </div>
+                                <div className="max-h-48 overflow-y-auto bg-[#0A0A0A] border border-[#262626] rounded-md p-1 space-y-0.5">
+                                  {(() => {
+                                    const q = editMemberSearch.toLowerCase();
+                                    const list = q
+                                      ? members.filter(
+                                          (m) =>
+                                            (m.nume || "").toLowerCase().includes(q) ||
+                                            (m.nickname || "").toLowerCase().includes(q) ||
+                                            (m.discord_username || "").toLowerCase().includes(q),
+                                        )
+                                      : members;
+                                    if (list.length === 0) {
+                                      return (
+                                        <div className="text-center py-2 text-[10px] text-neutral-500">Niciun rezultat.</div>
+                                      );
+                                    }
+                                    return list.map((m) => {
+                                      const checked = editMemberIds.has(m.discord_user_id);
+                                      return (
+                                        <button
+                                          key={m.discord_user_id}
+                                          onClick={() => toggleEditMember(m.discord_user_id)}
+                                          data-testid={`action-edit-member-${a.id}-${m.discord_user_id}`}
+                                          className={`w-full flex items-center gap-2 px-2 py-1 rounded text-left text-xs transition-colors ${
+                                            checked
+                                              ? "bg-amber-500/10 text-amber-300"
+                                              : "hover:bg-[#1A1A1A] text-neutral-300"
+                                          }`}
+                                        >
+                                          {checked ? (
+                                            <CheckSquare className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+                                          ) : (
+                                            <Square className="w-3.5 h-3.5 shrink-0 text-neutral-600" strokeWidth={1.5} />
+                                          )}
+                                          <span className="truncate flex-1">
+                                            {memberDisplay(m, nicknameMap)}
+                                          </span>
+                                          <span className="text-[9px] text-neutral-600 mono truncate">@{m.discord_username}</span>
+                                        </button>
+                                      );
+                                    });
+                                  })()}
+                                </div>
                               </div>
                               <div className="flex items-center gap-2">
                                 <Button
